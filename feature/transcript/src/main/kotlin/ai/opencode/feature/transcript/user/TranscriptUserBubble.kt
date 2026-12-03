@@ -28,8 +28,11 @@ import ai.opencode.server.model.SessionLink
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -582,6 +585,11 @@ private class UserBubbleSelectionToolbar(private val platform: TextToolbar, priv
 /** Back ends the selection (iOS: tapping elsewhere), ahead of the screen's own Back while it's up. */
 @Composable
 private fun SelectionBackHandler(onBack: () -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (LocalOnBackPressedDispatcherOwner.current == null) return
+        BackHandler(onBack = onBack)
+        return
+    }
     val activity = LocalContext.current.findActivity() ?: return
     val current by rememberUpdatedState(onBack)
     DisposableEffect(activity) {
@@ -625,7 +633,9 @@ internal fun Modifier.voiceMessageBackground(
     val reduceMotion = rememberReduceMotion()
     val colors = OpenCodeTheme.colors
     // The shader compiles only for a bubble that reveals, not for every row.
-    val glow = remember { lazy(LazyThreadSafetyMode.NONE) { AgentRevealGlow() } }
+    val glow = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) lazy(LazyThreadSafetyMode.NONE) { AgentRevealGlow() } else null
+    }
     // Only the shape: a run's corners tighten or round on their own.
     val full = TranscriptMetrics.bubbleCornerRadius
     val spec = PromotionMotion.animation<Dp>(reduceMotion)
@@ -647,7 +657,7 @@ internal fun Modifier.voiceMessageBackground(
                     canvas.saveLayer(Rect(0f, 0f, size.width, size.height), Paint().apply { alpha = body })
                     drawOutline(outline, colors.userBubble.copy(alpha = colors.userBubble.alpha * fillAlpha))
                     // Clipped to the bubble's shape, as iOS clips the light (`clipShape`).
-                    clipPath(Path().apply { addOutline(outline) }) { with(glow.value) { draw(reveal.light, corners, colors.isDark) } }
+                    clipPath(Path().apply { addOutline(outline) }) { glow?.value?.let { with(it) { draw(reveal.light, corners, colors.isDark) } } }
                     canvas.restore()
                 }
             }
@@ -655,7 +665,7 @@ internal fun Modifier.voiceMessageBackground(
                 if (!resting) {
                     drawIntoCanvas { canvas ->
                         canvas.saveLayer(Rect(0f, 0f, size.width, size.height), Paint().apply { alpha = body })
-                        clipPath(Path().apply { addOutline(outline) }) { with(glow.value) { draw(reveal.light, corners, colors.isDark) } }
+                        clipPath(Path().apply { addOutline(outline) }) { glow?.value?.let { with(it) { draw(reveal.light, corners, colors.isDark) } } }
                         canvas.restore()
                     }
                 }

@@ -19,6 +19,8 @@ import android.window.BackEvent
 import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -1551,11 +1553,15 @@ private fun StatusBarEffect(controller: MediaViewerController) {
 }
 
 /**
- * Back dismisses the viewer. The platform's back dispatcher at overlay priority, so it wins over
- * the app's own handlers while the viewer is up.
+ * Back dismisses the viewer, ahead of the app's own handlers while the viewer is up.
  */
 @Composable
 internal fun MediaBackHandler(enabled: Boolean, onBack: () -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (LocalOnBackPressedDispatcherOwner.current == null) return
+        BackHandler(enabled = enabled, onBack = onBack)
+        return
+    }
     val activity = LocalContext.current.findActivity() ?: return
     val currentOnBack by rememberUpdatedState(onBack)
     DisposableEffect(activity, enabled) {
@@ -1579,6 +1585,11 @@ internal fun MediaPredictiveBackHandler(
     onCancelled: () -> Unit,
     onInvoked: () -> Unit,
 ) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (LocalOnBackPressedDispatcherOwner.current == null) return
+        BackHandler(enabled = enabled, onBack = onInvoked)
+        return
+    }
     val activity = LocalContext.current.findActivity() ?: return
     val currentOnStarted by rememberUpdatedState(onStarted)
     val currentOnProgressed by rememberUpdatedState(onProgressed)

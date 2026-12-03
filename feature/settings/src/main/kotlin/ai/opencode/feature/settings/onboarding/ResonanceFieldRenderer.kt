@@ -2,6 +2,7 @@ package ai.opencode.feature.settings.onboarding
 
 import ai.opencode.core.tuning.AnimationTimeScale
 import ai.opencode.core.tuning.TunableSpring
+import android.annotation.SuppressLint
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RuntimeShader
@@ -51,7 +52,11 @@ internal class ResonanceSpring(var value: Double) {
  * Springs the field's channels toward the scene and draws it: [ResonanceFieldCells] lights the
  * lattice, the ground shader paints behind it, the needles go in one batch of vertices, and the
  * mark shader draws over them. A plain object, used on the main thread.
+ *
+ * RuntimeShader is API 33: on Android 12 the ground and the mark are null, so only the CPU-lit
+ * needles draw.
  */
+@SuppressLint("NewApi")
 internal class ResonanceFieldRenderer {
     var isDark = true
     var reduceMotion = false
@@ -368,8 +373,8 @@ internal class ResonanceFieldRenderer {
      */
     fun draw(
         canvas: Canvas,
-        ground: RuntimeShader,
-        mark: RuntimeShader,
+        ground: RuntimeShader?,
+        mark: RuntimeShader?,
         scene: ResonanceFieldScene,
         now: Double,
         width: Float,
@@ -414,13 +419,13 @@ internal class ResonanceFieldRenderer {
         worker = null
     }
 
-    private fun drawFrame(canvas: Canvas, frame: ResonanceFieldFrame, ground: RuntimeShader, mark: RuntimeShader, width: Float, height: Float) {
+    private fun drawFrame(canvas: Canvas, frame: ResonanceFieldFrame, ground: RuntimeShader?, mark: RuntimeShader?, width: Float, height: Float) {
         val c = frame.cells
         val k = frame.density
         val dark = frame.dark
         val wc = ResonanceFieldCells.sat(c.wc)
         val we = ResonanceFieldCells.sat(c.we)
-        if (frame.over < 1f) {
+        if (ground != null && frame.over < 1f) {
             ground.setFloatUniform("k", k)
             ground.setFloatUniform("mc", c.markX, c.markY)
             ground.setFloatUniform("dark", dark)
@@ -460,7 +465,7 @@ internal class ResonanceFieldRenderer {
         }
 
         val markAlpha = frame.visible * (1f - frame.over)
-        if (markAlpha > 0.002f) {
+        if (mark != null && markAlpha > 0.002f) {
             mark.setFloatUniform("k", k)
             mark.setFloatUniform("mc", c.markX, c.markY)
             mark.setFloatUniform("mu", MU.toFloat())

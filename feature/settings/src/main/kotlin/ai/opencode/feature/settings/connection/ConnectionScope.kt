@@ -2,10 +2,12 @@ package ai.opencode.feature.settings.connection
 
 import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -15,18 +17,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -131,6 +137,7 @@ internal data class ScopePalette(val main: ScopeColor, val mainCore: ScopeColor,
  * Rasterises the trace on the CPU each frame and draws the lit grid. A plain object owned by the
  * view (per-frame motion lives here, not in a reducer).
  */
+@SuppressLint("NewApi") // RuntimeShader (API 33); Android 12 draws the field as Canvas dots.
 internal class ConnectionScopeRenderer {
     companion object {
         /**
@@ -166,8 +173,9 @@ internal class ConnectionScopeRenderer {
     var highContrast = false
 
     private val raster = ConnectionTraceRaster()
-    private val shader = RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT)
-    private val brush = ShaderBrush(shader)
+    private val shader: RuntimeShader? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT) else null
+    private val brush: ShaderBrush? = shader?.let { ShaderBrush(it) }
     private var grid: DotScopeGrid? = null
     /** Two fields, alternated per frame, so the render thread never reads one being written. */
     private var fields: List<Pair<Bitmap, BitmapShader>> = emptyList()
@@ -226,9 +234,15 @@ internal class ConnectionScopeRenderer {
 
         raster.render(monitor.health, grid, now, elapsed, isStill, highContrast, pixels)
         bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
-        shader.setInputShader("field", fieldShader)
 
         val (main, mainCore) = trace!!
+        val shader = shader
+        val brush = brush
+        if (shader == null || brush == null) {
+            drawCanvasField(scope, grid, main, mainCore, palette, isDark)
+            return
+        }
+        shader.setInputShader("field", fieldShader)
         shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
         shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
         shader.setFloatUniform("state", if (isDark) 1f else 0f, if (highContrast) 1.3f else 1f, FIELD_SCALE, 0f)
@@ -238,6 +252,41 @@ internal class ConnectionScopeRenderer {
         shader.setFloatUniform("alertTint", palette.alert.r, palette.alert.g, palette.alert.b, palette.alert.a)
         shader.setFloatUniform("alertCore", palette.alertCore.r, palette.alertCore.g, palette.alertCore.b, palette.alertCore.a)
         scope.drawRect(brush)
+    }
+
+    /** Android 12's field: the same lit cells, each drawn as a Canvas dot instead of an AGSL pass. */
+    private fun drawCanvasField(scope: DrawScope, grid: DotScopeGrid, main: ScopeColor, mainCore: ScopeColor, palette: ScopePalette, dark: Boolean) {
+        val top = if (dark) 0.96f else 1f
+        for (d in 0 until grid.count) {
+            val packed = pixels[d]
+            val alert = ((packed shr 16) and 0xFF) / 255f * FIELD_SCALE
+            val lit = ((packed shr 8) and 0xFF) / 255f * FIELD_SCALE
+            val fresh = (packed and 0xFF) / 255f
+            val light = min(1f, 1f - (1f - min(alert, 1f)) * (1f - min(lit, 1f)))
+            val col = d % grid.columns
+            val row = d / grid.columns
+            val x = grid.originX + (col + 0.5f) * grid.pitch
+            val y = grid.originY + (row + 0.5f) * grid.pitch
+            // The trace fades in from each side of the box, as the shader's window does.
+            val xDp = x / grid.scale
+            val win = smoothstep(0f, windowFade, minOf(xDp - windowInset, grid.width - xDp - windowInset))
+            if (win <= 0f) continue
+            val down = if (grid.height > 0f) abs(y / grid.scale - grid.height / 2) / (grid.height / 2) else 0f
+            val dim = (if (dark) 0.06f else 0.075f) * (1f - 0.7f * smoothstep(0.35f, 0.95f, down)) * (if (highContrast) 1.3f else 1f)
+            val alpha = (dim + (top - dim) * light.pow((if (dark) 0.9f else 0.75f) * (1.4f - 0.4f * fresh))) * win
+            val radius = (0.25f + 0.17f * light.pow(0.6f)) * (1f - 0.18f * (1f - fresh) * smoothstep(0.03f, 0.2f, light)) * grid.pitch
+            val core = (light * light * 1.1f).coerceAtMost(0.9f) * (0.3f + 0.7f * fresh)
+            val share = if (alert + lit > 0.02f) alert / (alert + lit) else 0f
+            val cool = main + (mainCore - main) * core
+            val warm = palette.alert + (palette.alertCore - palette.alert) * core
+            val colour = cool + (warm - cool) * share
+            scope.drawCircle(Color(colour.r, colour.g, colour.b, alpha), radius, Offset(x, y))
+        }
+    }
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 }
 
