@@ -6,6 +6,7 @@ import ai.opencode.core.dependencies.dependency
 import android.app.LocaleConfig
 import android.app.LocaleManager
 import android.icu.util.ULocale
+import android.os.Build
 import android.os.LocaleList
 import java.text.Normalizer
 import java.util.Locale
@@ -27,6 +28,18 @@ class AppLanguageClient(
     companion object Key : DependencyKey<AppLanguageClient> {
         override val liveValue: AppLanguageClient by lazy {
             val context = dependency(AppContext)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                // Per-app languages arrived in Android 13; older phones follow the system language.
+                return@lazy AppLanguageClient(
+                    supported = { emptyList() },
+                    current = { null },
+                    systemLocales = {
+                        val locales = LocaleList.getDefault()
+                        List(locales.size()) { locales.get(it) }.ifEmpty { listOf(Locale.getDefault()) }
+                    },
+                    set = {},
+                )
+            }
             val manager = context.getSystemService(LocaleManager::class.java)
             AppLanguageClient(
                 supported = {
