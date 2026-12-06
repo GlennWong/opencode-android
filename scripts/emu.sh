@@ -19,7 +19,7 @@ else
 fi
 ADB="$ANDROID_HOME/platform-tools/adb"
 EMULATOR="$ANDROID_HOME/emulator/emulator"
-AVD=OpenCode_API_36
+AVD=${OPENCODE_AVD:-OpenCode_API_36}
 APP_ID=ai.opencode.mobilecode.debug
 
 command=${1:-}
