@@ -32,6 +32,9 @@ grep -q 'const val MIN_SDK = 31' build-logic/src/main/kotlin/OpenCodePlugins.kt 
 
 scripts/check.sh
 
+# lint cannot see inside the port's @SuppressLint("NewApi"), so check what it hides too.
+scripts/api31-audit.sh
+
 if [[ "${1:-}" == "--push" ]]; then
   git push --force-with-lease origin main
 fi
