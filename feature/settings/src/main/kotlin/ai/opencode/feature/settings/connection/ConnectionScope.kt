@@ -137,7 +137,6 @@ internal data class ScopePalette(val main: ScopeColor, val mainCore: ScopeColor,
  * Rasterises the trace on the CPU each frame and draws the lit grid. A plain object owned by the
  * view (per-frame motion lives here, not in a reducer).
  */
-@SuppressLint("NewApi") // RuntimeShader (API 33); Android 12 draws the field as Canvas dots.
 internal class ConnectionScopeRenderer {
     companion object {
         /**
@@ -173,9 +172,15 @@ internal class ConnectionScopeRenderer {
     var highContrast = false
 
     private val raster = ConnectionTraceRaster()
+    // RuntimeShader is API 33; on Android 12 it stays null and draw() takes the Canvas field.
+    @SuppressLint("NewApi")
     private val shader: RuntimeShader? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT) else null
-    private val brush: ShaderBrush? = shader?.let { ShaderBrush(it) }
+    private val brush: ShaderBrush? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        shader?.let { ShaderBrush(it) }
+    } else {
+        null
+    }
     private var grid: DotScopeGrid? = null
     /** Two fields, alternated per frame, so the render thread never reads one being written. */
     private var fields: List<Pair<Bitmap, BitmapShader>> = emptyList()
@@ -199,22 +204,25 @@ internal class ConnectionScopeRenderer {
         if (next != grid) {
             grid = next
             pixels = IntArray(next.count)
-            fields = List(2) {
+            // Only the AGSL pass samples a bitmap; Android 12 reads [pixels] straight off the
+            // raster, and BitmapShader.setFilterMode is API 33, so it builds no fields at all.
+            fields = if (shader == null) emptyList() else List(2) {
                 val bitmap = Bitmap.createBitmap(next.columns, next.rows, Bitmap.Config.ARGB_8888)
-                bitmap to BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
-                    filterMode = BitmapShader.FILTER_MODE_NEAREST
+                val field = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                // FILTER_MODE_NEAREST keeps the dots crisp; the setter is API 33, like the pass that reads it.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    field.filterMode = BitmapShader.FILTER_MODE_NEAREST
                 }
+                bitmap to field
             }
             frameIndex = 0
         }
         return grid
     }
 
+    @SuppressLint("NewApi") // The AGSL pass below; Android 12 returns from drawCanvasField first.
     fun draw(scope: DrawScope, monitor: ConnectionMonitor) {
         val grid = prepareGrid(scope) ?: return
-        if (fields.isEmpty()) return
-        val (bitmap, fieldShader) = fields[frameIndex]
-        frameIndex = (frameIndex + 1) % fields.size
 
         val now = monitor.now()
         val elapsed = min(0.1, now - (lastFrame ?: now))
@@ -233,15 +241,17 @@ internal class ConnectionScopeRenderer {
         }
 
         raster.render(monitor.health, grid, now, elapsed, isStill, highContrast, pixels)
-        bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
 
         val (main, mainCore) = trace!!
         val shader = shader
         val brush = brush
-        if (shader == null || brush == null) {
+        if (shader == null || brush == null || fields.isEmpty()) {
             drawCanvasField(scope, grid, main, mainCore, palette, isDark)
             return
         }
+        val (bitmap, fieldShader) = fields[frameIndex]
+        frameIndex = (frameIndex + 1) % fields.size
+        bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
         shader.setInputShader("field", fieldShader)
         shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
         shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
