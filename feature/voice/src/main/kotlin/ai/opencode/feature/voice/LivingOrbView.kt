@@ -2,18 +2,21 @@ package ai.opencode.feature.voice
 
 import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.tuning.AnimationTimeScale
+import ai.opencode.core.ui.OpenCodeTheme
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.ColorSpace
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.os.Build
 import android.util.Half
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -22,6 +25,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -108,7 +113,11 @@ fun LivingOrbView(config: LivingOrbConfig, modifier: Modifier = Modifier, isHidd
     LaunchedEffect(Unit) { WispOrbTunables.register() }
     val reduceMotion = rememberReduceMotion()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val renderer = remember { WispOrbRenderer.make() } ?: return
+    val renderer = remember { WispOrbRenderer.make() }
+    if (renderer == null) {
+        LivingOrbFallback(config, modifier, isHidden, bloom)
+        return
+    }
     val density = LocalDensity.current.density
     var size by remember { mutableStateOf(IntSize.Zero) }
     var frame by remember { mutableIntStateOf(0) }
@@ -153,11 +162,72 @@ fun LivingOrbView(config: LivingOrbConfig, modifier: Modifier = Modifier, isHidd
 }
 
 /**
+ * Android 12's call orb: a soft pearl disc that answers the call's voices, standing in for Wisp's
+ * AGSL lens. A [LivingOrbConfig.bloom] places it where the shader would draw it.
+ */
+@Composable
+private fun LivingOrbFallback(
+    config: LivingOrbConfig,
+    modifier: Modifier = Modifier,
+    isHidden: Boolean = false,
+    bloom: (() -> LivingOrbBloom?)? = null,
+) {
+    val reduceMotion = rememberReduceMotion()
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val currentConfig by rememberUpdatedState(config)
+    val isDark = OpenCodeTheme.colors.isDark
+    val density = LocalDensity.current.density
+    val levels = VoiceAudioLevels.shared
+    var level by remember { mutableFloatStateOf(0f) }
+    val isPaused = isHidden || !lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(isPaused, reduceMotion, config.isMuted, config.isSpeaking) {
+        if (isPaused) return@LaunchedEffect
+        if (reduceMotion) {
+            level = if (currentConfig.isSpeaking && !currentConfig.isMuted) 0.35f else 0f
+            return@LaunchedEffect
+        }
+        while (true) {
+            withFrameNanos {
+                val live = levels.snapshot()
+                val voice = if (currentConfig.isMuted) live.assistant else max(live.user, live.assistant)
+                val speaking = if (currentConfig.isSpeaking && !currentConfig.isMuted) max(voice, 0.22f) else voice
+                level += (min(1f, speaking * 2.4f) - level) * 0.25f
+            }
+        }
+    }
+
+    Canvas(modifier.clearAndSetSemantics {}) {
+        if (isHidden) return@Canvas
+        val spot = bloom?.invoke() ?: config.bloom
+        val center = spot?.center?.let { Offset(it.x * density, it.y * density) } ?: Offset(size.width / 2, size.height / 2)
+        val base = spot?.radius?.times(density) ?: (min(size.width, size.height) * 0.34f)
+        if (base < 1f) return@Canvas
+        val radius = base * (0.97f + 0.06f * level)
+        val palette = DotScopePalette.pearlPalette(isDark)
+        val pearl = Color(palette.you[0], palette.you[1], palette.you[2], palette.you[3])
+        val core = Color(palette.youCore[0], palette.youCore[1], palette.youCore[2], palette.youCore[3])
+        drawCircle(
+            brush = Brush.radialGradient(
+                0f to pearl.copy(alpha = 0.28f + 0.22f * level),
+                0.6f to pearl.copy(alpha = 0.14f + 0.16f * level),
+                1f to pearl.copy(alpha = 0f),
+                center = center,
+                radius = radius * 2.1f,
+            ),
+            radius = radius * 2.1f,
+            center = center,
+        )
+        drawCircle(color = core.copy(alpha = 0.45f + 0.35f * level), radius = radius * 0.55f, center = center)
+    }
+}
+
+/**
  * Steps [WispOrbSim] at display rate and draws a frame: [WispOrbCells] lights every LED, then
  * [WispOrbShaders] rasterises the lens. A plain object, one per mounted orb; main thread only.
  *
  * Android: the cell kernel runs on the CPU and its cells reach the shader as a half-float bitmap.
  */
+@SuppressLint("NewApi") // RuntimeShader (API 33); make() returns null before it.
 class WispOrbRenderer private constructor() {
     private val shader = RuntimeShader(WispOrbShaders.wispOrbFragment)
     private val sim = WispOrbSim()
@@ -308,7 +378,10 @@ class WispOrbRenderer private constructor() {
         /** `WISP_TRACE`. */
         const val traceCount = 64
 
-        fun make(): WispOrbRenderer? = runCatching { WispOrbRenderer() }.getOrNull()
+        fun make(): WispOrbRenderer? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+            return runCatching { WispOrbRenderer() }.getOrNull()
+        }
     }
 }
 

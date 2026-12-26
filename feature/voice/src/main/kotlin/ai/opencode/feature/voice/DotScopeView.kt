@@ -13,6 +13,7 @@ import android.graphics.BitmapShader
 import android.graphics.ColorSpace
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.os.Build
 import android.util.Half
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
@@ -165,6 +166,7 @@ object DotScopePalette {
  * packing run on Default. The mutex covers both, so frames never advance the simulation or reuse
  * its buffer concurrently.
  */
+@SuppressLint("NewApi") // RuntimeShader (API 33); make() returns null before it so Android 12 draws no scope.
 class DotScopeRenderer private constructor() {
     private var simulation = DotScopeSimulation()
     private var lastFrame: Double? = null
@@ -366,6 +368,7 @@ class DotScopeRenderer private constructor() {
          * at most once a launch.
          */
         fun prepare() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
             if (prepared) return
             prepared = true
             Thread { runCatching { RuntimeShader(DotScopeShaders.dotScopeFragment) } }.start()
@@ -385,9 +388,12 @@ class DotScopeRenderer private constructor() {
         /** Whether display frame [frame] draws: all of them, or every other one while quiet. */
         fun drawsFrame(isQuiet: Boolean, frame: Long): Boolean = !isQuiet || frame % 2 == 0L
 
-        fun make(): DotScopeRenderer? = runCatching { DotScopeRenderer() }
-            .onFailure { AppLog.voice.error("dot_scope_shader_failed type=${it.javaClass.simpleName}") }
-            .getOrNull()
+        fun make(): DotScopeRenderer? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+            return runCatching { DotScopeRenderer() }
+                .onFailure { AppLog.voice.error("dot_scope_shader_failed type=${it.javaClass.simpleName}") }
+                .getOrNull()
+        }
 
         /**
          * A 6.4 s exchange: you speak, a beat, the agent answers, a beat. Each voice is a

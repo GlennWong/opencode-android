@@ -1,22 +1,27 @@
 # The Android 12 port
 
-`main` in this fork is upstream [`anomalyco/opencode-android`](https://github.com/anomalyco/opencode-android)
-`dev` plus this port's commits: the app runs on Android 12 (API 31) instead of Android 13 (API 33).
-That branch is downstream only. It is **rebased** onto upstream `dev`, never merged into it, and
-pushed with `--force-with-lease`; do not open pull requests from it.
+`main` in this fork is the `android/` tree from upstream
+[`anomalyco/opencode-mobile`](https://github.com/anomalyco/opencode-mobile) `dev` plus this
+port's commits: the app runs on Android 12 (API 31) instead of Android 13 (API 33). The upstream
+Android app moved there from `anomalyco/opencode-android` in December 2026.
+
+This branch is downstream only. It imports the official tree, reapplies the Android 12 patch with
+a three-way apply, and pushes with `--force-with-lease`; do not open pull requests from it.
 
 ## Syncing
 
 ```bash
-scripts/sync-upstream.sh          # fetch upstream/dev, rebase main, run the checks
+scripts/sync-upstream.sh          # import mobile/android, reapply the port, run the checks
 scripts/sync-upstream.sh --push   # ... and force-push main
 ```
 
-or by hand:
+The script reads the official `opencode-mobile/dev` commit through GitHub's tarball endpoint. It
+does not fetch the whole mobile monorepo (which is large and can fail on a partial connection).
+For a manual sync, import only `opencode-mobile/android/`, then apply the diff from the previous
+`chore(sync): import the latest Android tree from opencode-mobile` commit to the Android 12 port,
+run the checks below, and push with `--force-with-lease`.
 
 ```bash
-git fetch upstream --prune
-git rebase upstream/dev
 scripts/check.sh
 scripts/api31-audit.sh
 OPENCODE_AVD=OpenCode_API_31 scripts/emu.sh install   # API 31 smoke test
@@ -49,14 +54,15 @@ rebase. It strips the suppressions, lints, and fails on anything they were hidin
 exempt because the object is only constructed on Android 13+ (`make()` returns null before it);
 that list is the audit's only allowance — add to it only with the same proof.
 
-## Resolving a rebase
+## Resolving an upstream import
 
 - Prefer upstream's version of a file it rewrote, then re-apply only the guard or fallback.
   Do not reformat or restructure upstream code; keep the diff reviewable.
 - Keep new behaviour in new files where possible (`Android12` fallbacks) and put the version
   checks at the call site, so upstream refactors hit one line instead of a whole class.
 - `git rerere` is enabled in this clone; earlier resolutions replay automatically.
-- `git range-diff upstream/dev@{1} upstream/dev main@{1} main` shows how the port changed.
+- `git diff <previous-import>..HEAD` shows the port that will be reapplied; the import commit is
+  named `chore(sync): import the latest Android tree from opencode-mobile`.
 
 ## What the port changes
 
@@ -85,4 +91,4 @@ that list is the audit's only allowance — add to it only with the same proof.
 Generic fixes do not belong in this port: `URLDecoder`/`URLEncoder` string overloads,
 `InputStream.readNBytes`, the `VibrationAttributes` builder and `Geocoder` listener fallbacks are
 useful to any minSdk. Offer them upstream as separate pull requests; every one accepted shrinks
-the next rebase. The minSdk change itself is this fork's product decision and stays here.
+the next import. The minSdk change itself is this fork's product decision and stays here.
