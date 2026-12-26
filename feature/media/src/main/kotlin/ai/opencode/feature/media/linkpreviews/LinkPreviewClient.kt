@@ -17,7 +17,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -723,15 +722,14 @@ private object LinkPreviewLabGate {
             released.complete(Unit)
         } else {
             runCatching {
-                ContextCompat.registerReceiver(
-                    dependency(AppContext).applicationContext,
+                dependency(AppContext).applicationContext.registerReceiver(
                     object : BroadcastReceiver() {
                         override fun onReceive(context: Context, intent: Intent) {
                             released.complete(Unit)
                         }
                     },
                     IntentFilter(RELEASE),
-                    ContextCompat.RECEIVER_EXPORTED,
+                    Context.RECEIVER_EXPORTED,
                 )
             }.onFailure { released.complete(Unit) }
         }

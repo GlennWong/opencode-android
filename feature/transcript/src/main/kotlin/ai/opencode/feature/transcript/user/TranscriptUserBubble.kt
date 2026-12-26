@@ -1,6 +1,8 @@
 package ai.opencode.feature.transcript.user
 
 import ai.opencode.core.R as CoreR
+import ai.opencode.core.ui.ProseDirection
+import ai.opencode.core.ui.toTextDirection
 import ai.opencode.feature.transcript.rows.LocalRowHeightMotion
 import ai.opencode.feature.transcript.rows.DisclosureMotion
 import androidx.compose.animation.core.Animatable
@@ -28,11 +30,8 @@ import ai.opencode.server.model.SessionLink
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.os.Build
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -40,6 +39,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
@@ -97,9 +97,11 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.max
@@ -221,6 +223,8 @@ private fun UserBubbleFace(
     // Opacity rather than a secondary style, so promotion can animate it.
     val pendingAlpha by animateFloatAsState(if (isPending) 0.6f else 1f, PromotionMotion.animation(reduceMotion, morphs), label = "pending")
     val metrics = UserBubbleFold.Metrics.current()
+    val ambient = LocalLayoutDirection.current
+    val bubbleDirection = remember(text, ambient) { userBubbleTextDirection(text, ambient) }
     UserBubbleFoldView(
         metrics = metrics,
         fold = fold,
@@ -231,14 +235,17 @@ private fun UserBubbleFace(
                 UserBubbleText(
                     text,
                     maxLines,
+                    bubbleDirection,
                     Modifier
                         .graphicsLayer { alpha = (if (isSelecting) 0f else pendingAlpha) * reveal.text.toFloat() }
                         .then(if (isSelecting) Modifier.clearAndSetSemantics { } else Modifier),
                 )
                 if (isSelecting) {
                     UserBubbleSelectableText(
-                        text = SessionMentions.shown(text, LocalSessionLinks.current),
+                        // The same characters the open fold shows, without its ellipsis; Copy has them all.
+                        text = SessionMentions.shown(text.take(UserBubbleFold.openCharacters), LocalSessionLinks.current),
                         isPending = isPending,
+                        textDirection = bubbleDirection,
                         onCopy = onCopy,
                         onEndSelection = onEndSelection,
                         modifier = Modifier.matchParentSize().graphicsLayer { alpha = reveal.text.toFloat() },
@@ -259,8 +266,9 @@ private fun UserBubbleFace(
 /**
  * A long user message folds: past [overLines] lines its bubble shows [showLines], fading out over
  * its last two into Show More, which opens it in place on the list's disclosure motion (Show Less
- * closes it). Whatever sent it, typed, dictated, or another client's paste. TalkBack reads the
- * whole message either way (iOS `UserBubbleFold`).
+ * closes it). Whatever sent it, typed, dictated, or another client's paste. TalkBack reads what
+ * the fold lays out: at most [closedCharacters] closed and [openCharacters] open (iOS
+ * `UserBubbleFold`).
  */
 object UserBubbleFold {
     const val overLines = 12
@@ -269,6 +277,8 @@ object UserBubbleFold {
     const val closedLines = overLines + 3
     /** Characters a closed fold lays out, and TalkBack reads: far more than [closedLines] hold. */
     const val closedCharacters = 10_000
+    /** Characters an open fold lays out, TalkBack reads and Select covers; Copy has them all. */
+    const val openCharacters = 50_000
     const val lineSpacing = 2f
     val fade: Dp = 44.dp
     /** Show More's row, under the text inside the bubble. */
@@ -309,13 +319,20 @@ object UserBubbleFold {
 
     /** Whether text this tall folds. */
     fun folds(height: Float, metrics: Metrics): Boolean = height > metrics.limit
+
+    /** The text a fold lays out; an open one ends in an ellipsis where it cuts a longer message. */
+    fun shown(text: String, isClosed: Boolean): String {
+        if (isClosed) return text.take(closedCharacters)
+        if (text.length <= openCharacters) return text
+        return text.take(openCharacters) + "…"
+    }
 }
 
 /**
  * Lays the text out whole when it fits the limit, otherwise folded with its control: one
  * measurement, so the row's first layout is already its height (iOS `UserBubbleFoldView`).
  * Closed, it lays out only [UserBubbleFold.closedLines], ending in an ellipsis below the cut, so its
- * last shown lines fade out mid-sentence; open or opening, it lays out the whole text.
+ * last shown lines fade out mid-sentence; open or opening, it lays out [UserBubbleFold.openCharacters].
  */
 @Composable
 private fun UserBubbleFoldView(
@@ -426,16 +443,31 @@ private fun UserBubbleFoldView(
  * titles (iOS `SessionMentionText` in the bubble), at the bubble's line spacing; plain text when
  * it mentions none.
  */
+private fun userBubbleTextDirection(text: String, ambient: LayoutDirection): TextDirection {
+    val sample = text.take(UserBubbleFold.openCharacters)
+    fun detectLine(line: String): LayoutDirection? =
+        SessionLink.marked(line)?.proseDirection() ?: ProseDirection.detect(line)
+    if ('\n' !in sample) return (detectLine(sample) ?: ambient).toTextDirection()
+    var seen: LayoutDirection? = null
+    for (line in sample.split('\n')) {
+        val dir = detectLine(line) ?: continue
+        if (seen == null) seen = dir else if (seen != dir) return TextDirection.Content
+    }
+    return (seen ?: ambient).toTextDirection()
+}
+
 @Composable
-private fun UserBubbleText(text: String, maxLines: Int, modifier: Modifier) {
+private fun UserBubbleText(text: String, maxLines: Int, textDirection: TextDirection, modifier: Modifier) {
     val colors = OpenCodeTheme.colors
     // An ellipsized last line runs to the end of the text, and Android measures and draws all of it.
-    val shown = if (maxLines == Int.MAX_VALUE) text else text.take(UserBubbleFold.closedCharacters)
+    val isClosed = maxLines != Int.MAX_VALUE
+    val shown = remember(text, isClosed) { UserBubbleFold.shown(text, isClosed) }
     val marked = remember(shown) { SessionLink.marked(shown) }
     // Android lays out every line past maxLines unless it ellipsizes; the ellipsis sits under the fold.
     val overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis
+    val bubbleStyle = UserBubbleTextStyle.copy(textDirection = textDirection)
     if (marked == null) {
-        Text(shown, style = UserBubbleTextStyle, color = colors.text, overflow = overflow, maxLines = maxLines, modifier = modifier)
+        Text(shown, style = bubbleStyle, color = colors.text, overflow = overflow, maxLines = maxLines, modifier = modifier)
         return
     }
     val style = currentMarkdownStyle()
@@ -449,7 +481,7 @@ private fun UserBubbleText(text: String, maxLines: Int, modifier: Modifier) {
             style, targets, density, listener, siteIcon = null,
         )
     }
-    ArrivingText(presented, emptyList(), UserBubbleTextStyle, colors.text, modifier, overflow = overflow, maxLines = maxLines)
+    ArrivingText(presented, emptyList(), bubbleStyle, colors.text, modifier, overflow = overflow, maxLines = maxLines)
     ReportsSessionLinks(presented.sessionIDs)
 }
 
@@ -468,7 +500,7 @@ private const val SELECTION_MENU_DELAY_MILLIS = 480L
  * [onCopy], `CopyTextTapped`).
  */
 @Composable
-private fun UserBubbleSelectableText(text: String, isPending: Boolean, onCopy: (String) -> Unit, onEndSelection: () -> Unit, modifier: Modifier) {
+private fun UserBubbleSelectableText(text: String, isPending: Boolean, textDirection: TextDirection, onCopy: (String) -> Unit, onEndSelection: () -> Unit, modifier: Modifier) {
     val state: TextFieldState = rememberTextFieldState(text)
     val focus = remember { FocusRequester() }
     val end by rememberUpdatedState(onEndSelection)
@@ -531,7 +563,10 @@ private fun UserBubbleSelectableText(text: String, isPending: Boolean, onCopy: (
         BasicTextField(
             state = state,
             readOnly = true,
-            textStyle = UserBubbleTextStyle.copy(color = OpenCodeTheme.colors.text.copy(alpha = if (isPending) 0.6f else 1f)),
+            textStyle = UserBubbleTextStyle.copy(
+                color = OpenCodeTheme.colors.text.copy(alpha = if (isPending) 0.6f else 1f),
+                textDirection = textDirection,
+            ),
             modifier = modifier
                 .focusRequester(focus)
                 .onFocusChanged {
@@ -589,11 +624,6 @@ private class UserBubbleSelectionToolbar(private val platform: TextToolbar, priv
 /** Back ends the selection (iOS: tapping elsewhere), ahead of the screen's own Back while it's up. */
 @Composable
 private fun SelectionBackHandler(onBack: () -> Unit) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        if (LocalOnBackPressedDispatcherOwner.current == null) return
-        BackHandler(onBack = onBack)
-        return
-    }
     val activity = LocalContext.current.findActivity() ?: return
     val current by rememberUpdatedState(onBack)
     DisposableEffect(activity) {
@@ -637,9 +667,7 @@ internal fun Modifier.voiceMessageBackground(
     val reduceMotion = rememberReduceMotion()
     val colors = OpenCodeTheme.colors
     // The shader compiles only for a bubble that reveals, not for every row.
-    val glow = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) lazy(LazyThreadSafetyMode.NONE) { AgentRevealGlow() } else null
-    }
+    val glow = remember { lazy(LazyThreadSafetyMode.NONE) { AgentRevealGlow() } }
     // Only the shape: a run's corners tighten or round on their own.
     val full = TranscriptMetrics.bubbleCornerRadius
     val spec = PromotionMotion.animation<Dp>(reduceMotion)
@@ -661,7 +689,7 @@ internal fun Modifier.voiceMessageBackground(
                     canvas.saveLayer(Rect(0f, 0f, size.width, size.height), Paint().apply { alpha = body })
                     drawOutline(outline, colors.userBubble.copy(alpha = colors.userBubble.alpha * fillAlpha))
                     // Clipped to the bubble's shape, as iOS clips the light (`clipShape`).
-                    clipPath(Path().apply { addOutline(outline) }) { glow?.value?.let { with(it) { draw(reveal.light, corners, colors.isDark) } } }
+                    clipPath(Path().apply { addOutline(outline) }) { with(glow.value) { draw(reveal.light, corners, colors.isDark) } }
                     canvas.restore()
                 }
             }
@@ -669,7 +697,7 @@ internal fun Modifier.voiceMessageBackground(
                 if (!resting) {
                     drawIntoCanvas { canvas ->
                         canvas.saveLayer(Rect(0f, 0f, size.width, size.height), Paint().apply { alpha = body })
-                        clipPath(Path().apply { addOutline(outline) }) { glow?.value?.let { with(it) { draw(reveal.light, corners, colors.isDark) } } }
+                        clipPath(Path().apply { addOutline(outline) }) { with(glow.value) { draw(reveal.light, corners, colors.isDark) } }
                         canvas.restore()
                     }
                 }

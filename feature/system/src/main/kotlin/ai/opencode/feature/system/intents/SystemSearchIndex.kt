@@ -110,7 +110,7 @@ internal object SystemSearchIndex {
                 continuation.resume(result)
             }
         }
-        val opened = created.resultValue.takeIf { created.isSuccess } ?: run {
+        val opened = created.takeIf { it.isSuccess }?.resultValue ?: run {
             AppLog.app.debug { "System search unavailable code=${created.resultCode}" }
             return null
         }
@@ -177,5 +177,5 @@ internal object SystemSearchIndex {
         if (failures != 0) AppLog.app.debug { "System search $what failed count=$failures" }
     }
 
-    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+    private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
 }
