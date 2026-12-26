@@ -46,10 +46,16 @@ tar -xzf "$archive" -C "$tree" --strip-components=1
 src="$tree/android"
 [[ -d "$src" ]] || { echo "Official tarball has no android/ tree." >&2; exit 1; }
 
-# Save only the Android 12 port. README is imported from the official tree and the fork's
-# android12 docs are preserved separately; root .github and LICENSE are fork-only files.
+# Save the Android 12 port and this fork's README customization. The files preserved during the
+# import are excluded because they already carry the current result into the new import commit.
 port_patch="$tmp/android12.patch"
-git diff --binary "$base"..HEAD -- . ':(exclude)README.md' > "$port_patch"
+git diff --binary "$base"..HEAD -- \
+  . \
+  ':(exclude).github' \
+  ':(exclude)LICENSE' \
+  ':(exclude)docs/android12.md' \
+  ':(exclude)scripts/api31-audit.sh' \
+  ':(exclude)scripts/sync-upstream.sh' > "$port_patch"
 
 python3 - "$src" <<'PY'
 from pathlib import Path
