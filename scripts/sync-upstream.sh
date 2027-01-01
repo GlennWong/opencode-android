@@ -24,7 +24,7 @@ if [[ ! "$official_sha" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 
-base=$(git log --format=%H --grep='import the latest Android tree from opencode-mobile' -1)
+base=$(git log --format=%H --grep='^chore(sync): import ' -1)
 if [[ -z "$base" ]]; then
   echo "No previous opencode-mobile import commit found." >&2
   exit 1
@@ -109,6 +109,11 @@ grep -q 'const val MIN_SDK = 31' build-logic/src/main/kotlin/OpenCodePlugins.kt 
 
 scripts/check.sh
 scripts/api31-audit.sh
+
+if [[ -n "$(git status --porcelain)" ]]; then
+  git add -A
+  git commit -m "feat(app): adapt the opencode-mobile Android tree to Android 12"
+fi
 
 if [[ "${1:-}" == "--push" ]]; then
   git push --force-with-lease origin main
