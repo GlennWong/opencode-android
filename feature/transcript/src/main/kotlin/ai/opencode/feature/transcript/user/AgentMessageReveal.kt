@@ -4,7 +4,9 @@ import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
 import ai.opencode.feature.media.TranscriptMetrics
 import ai.opencode.feature.transcript.TranscriptTunables
+import android.annotation.SuppressLint
 import android.graphics.RuntimeShader
+import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -157,15 +159,16 @@ half4 main(float2 position) {
 @Composable
 fun AgentMessageRevealLight(light: Double, corners: UserSurfaceCorners = UserSurfaceCorners.round, modifier: Modifier = Modifier) {
     val dark = OpenCodeTheme.colors.isDark
-    val glow = remember { AgentRevealGlow() }
+    val glow = remember { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) AgentRevealGlow() else null }
     Box(
         modifier
             .clip(corners.shape(TranscriptMetrics.bubbleCornerRadius))
-            .drawBehind { with(glow) { draw(light, corners, dark) } },
+            .drawBehind { glow?.let { with(it) { draw(light, corners, dark) } } },
     )
 }
 
 /** The reveal light's shader, drawn into a surface's own bounds (shared by [AgentMessageRevealLight] and the bubble fill). */
+@SuppressLint("NewApi") // RuntimeShader (API 33); callers create it only on Android 13+.
 internal class AgentRevealGlow {
     private val shader = RuntimeShader(AGENT_REVEAL_GLOW_AGSL)
     private val brush = ShaderBrush(shader)

@@ -19,6 +19,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.core.content.ContextCompat
 
 /**
  * While the voice lab runs ([VoiceLabDemo.isEnabled], debug builds only), the visible session acts
@@ -59,7 +60,7 @@ internal fun SessionVoiceLabTriggers(store: StoreOf<SessionFeature.State, Sessio
             }
         }
         val filter = IntentFilter().apply { VoiceLabTrigger.entries.forEach { addAction(it.notification) } }
-        val registered = runCatching { context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED) }.isSuccess
+        val registered = runCatching { ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED) }.isSuccess
         onDispose { if (registered) runCatching { context.unregisterReceiver(receiver) } }
     }
 }

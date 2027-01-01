@@ -1,5 +1,13 @@
 package ai.opencode.feature.session.agentactivity
 
+import android.annotation.SuppressLint
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.nativeCanvas
@@ -7,11 +15,12 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
  * Draws the orb: its soft radial glow, then each dot with its white-hot core and a faint halo, in
- * one GPU pass via [AgentActivityShaders.orbShader].
+ * one GPU pass ([OrbShaderPaint]) where AGSL is available, or as Canvas circles on Android 12.
  */
 object AgentActivityOrb {
     /** The glow's spill past the layout box, in the box's own unit. */
@@ -189,6 +198,8 @@ object AgentActivityOrb {
     }
 
     private val scratch = Packed()
+    private val shaderPaint: OrbShaderPaint? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) OrbShaderPaint() else null
 
     /**
      * Draws [field] centred on this scope's square layout box, its glow spilling [margin] past it.
@@ -201,18 +212,102 @@ object AgentActivityOrb {
         val m = margin(sizeDp) * density
         val side = box + 2 * m
         val packed = pack(field, cells, area = side, size = sizeDp, density = density, dark = dark, out = scratch)
-        val shader = AgentActivityShaders.orbShader
-        shader.setFloatUniform("header0", packed.header0)
-        shader.setFloatUniform("header1", packed.header1)
-        shader.setFloatUniform("glowRGB", packed.glowRGB)
-        shader.setFloatUniform("neutral", packed.neutral)
-        shader.setFloatUniform("neutralCore", packed.neutralCore)
-        shader.setFloatUniform("accent", packed.accent)
-        shader.setFloatUniform("accentCore", packed.accentCore)
-        shader.setFloatUniform("cells", packed.cells)
+        val paint = shaderPaint
         translate((size.width - box) / 2 - m, (size.height - box) / 2 - m) {
-            drawIntoCanvas { it.nativeCanvas.drawRect(0f, 0f, side, side, AgentActivityShaders.orbPaint) }
+            if (paint != null) {
+                drawIntoCanvas { paint.draw(it.nativeCanvas, packed, side) }
+            } else {
+                drawCanvasOrb(packed)
+            }
         }
+    }
+
+    /** Android 12's orb: the same lit cells and glow, drawn as circles instead of an AGSL pass. */
+    private fun DrawScope.drawCanvasOrb(packed: Packed) {
+        val origin = packed.header0[0]
+        val pitch = packed.header0[2]
+        val glowAmount = packed.header1[0]
+        val glowPeak = packed.header1[1]
+        val dark = packed.header1[2] > 0.5f
+        val centre = Offset(origin + 3.5f * pitch, origin + 3.5f * pitch)
+        if (glowAmount > 1e-3f) {
+            val reach = 3.6f * 2.2f * pitch
+            val rgb = packed.glowRGB
+            val peak = min(1f, glowAmount) * glowPeak
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0f to Color(rgb[0], rgb[1], rgb[2], peak),
+                    0.5f to Color(rgb[0], rgb[1], rgb[2], peak * 0.35f),
+                    1f to Color(rgb[0], rgb[1], rgb[2], 0f),
+                    center = centre,
+                    radius = reach,
+                ),
+                radius = reach,
+                center = centre,
+            )
+        }
+        val top = if (dark) 0.96f else 1f
+        val a0 = packed.header1[3]
+        for (i in 0 until 49) {
+            val base = i * 4
+            val dotSize = packed.cells[base + 3]
+            if (dotSize <= 0f) continue
+            val row = i / 7
+            val col = i % 7
+            val p = packed.cells[base].coerceIn(0f, 1f)
+            val fresh = packed.cells[base + 1].coerceIn(0f, 1f)
+            val dotAccent = packed.cells[base + 2].coerceIn(0f, 1f)
+            val sstep = smoothstep(0.03f, 0.2f, p)
+            val shrink = 1f + (0.82f + 0.18f * fresh - 1f) * sstep
+            val radius = (0.25f + 0.17f * p.pow(0.6f)) * shrink * pitch * dotSize
+            val exponent = (if (dark) 0.9f else 0.75f) * (1.4f + (1f - 1.4f) * fresh)
+            val alpha = a0 + (top - a0) * p.pow(exponent)
+            val core = (p * p * 1.1f).coerceAtMost(0.9f) * (0.3f + 0.7f * fresh)
+            val nr = packed.neutral[0] + (packed.neutralCore[0] - packed.neutral[0]) * core
+            val ng = packed.neutral[1] + (packed.neutralCore[1] - packed.neutral[1]) * core
+            val nb = packed.neutral[2] + (packed.neutralCore[2] - packed.neutral[2]) * core
+            val ar = packed.accent[0] + (packed.accentCore[0] - packed.accent[0]) * core
+            val ag = packed.accent[1] + (packed.accentCore[1] - packed.accent[1]) * core
+            val ab = packed.accent[2] + (packed.accentCore[2] - packed.accent[2]) * core
+            drawCircle(
+                color = Color(
+                    nr + (ar - nr) * dotAccent,
+                    ng + (ag - ng) * dotAccent,
+                    nb + (ab - nb) * dotAccent,
+                    alpha,
+                ),
+                radius = radius,
+                center = Offset(origin + (col + 0.5f) * pitch, origin + (row + 0.5f) * pitch),
+            )
+        }
+    }
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+}
+
+/**
+ * The one shared orb shader and paint. Main thread only: a glyph sets its uniforms and draws at
+ * once; a recorded draw keeps the native shader it was recorded with, since every uniform change
+ * makes a new native instance.
+ */
+@SuppressLint("NewApi") // RuntimeShader (API 33); built only where the platform has it.
+private class OrbShaderPaint {
+    private val runtime = RuntimeShader(AgentActivityShaders.ACTIVITY_ORB_FIELD)
+    private val paint = Paint().apply { shader = runtime }
+
+    fun draw(canvas: Canvas, packed: AgentActivityOrb.Packed, side: Float) {
+        runtime.setFloatUniform("header0", packed.header0)
+        runtime.setFloatUniform("header1", packed.header1)
+        runtime.setFloatUniform("glowRGB", packed.glowRGB)
+        runtime.setFloatUniform("neutral", packed.neutral)
+        runtime.setFloatUniform("neutralCore", packed.neutralCore)
+        runtime.setFloatUniform("accent", packed.accent)
+        runtime.setFloatUniform("accentCore", packed.accentCore)
+        runtime.setFloatUniform("cells", packed.cells)
+        canvas.drawRect(0f, 0f, side, side, paint)
     }
 }
 
