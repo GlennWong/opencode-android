@@ -22,6 +22,9 @@ data class AgentFileReference(
     /** The card the viewer zooms out of and back into. */
     val zoomSourceID: String get() = "file:$path"
 
+    /** `~`, `~/a.pdf` or `~\a.pdf`: inside the server's home folder. */
+    val isTildePath: Boolean get() = path == "~" || path.startsWith("~/") || path.startsWith("~\\")
+
     val name: String
         get() = media?.name ?: path.split('/', '\\').lastOrNull { it.isNotEmpty() } ?: path
 
@@ -109,13 +112,14 @@ data class AgentFileReference(
         val machinePath: MachinePath? = null,
     )
 
-    fun target(directory: String?): Target? {
+    /** [serverHome]: the server's home folder, for a `~/` path when [directory] isn't inside it. */
+    fun target(directory: String?, serverHome: String? = null): Target? {
         if (media != null) return null
         MachinePath.parse(path)?.let { return it.target() }
-        if (isWindowsAbsolute(path) || (directory != null && isWindowsAbsolute(directory))) return windowsTarget(directory)
+        if (isWindowsAbsolute(path) || (directory != null && isWindowsAbsolute(directory))) return windowsTarget(directory, serverHome)
         var path = this.path
         if (path.startsWith("~/") || path == "~") {
-            val home = home(directory) ?: return null
+            val home = home(directory) ?: serverHome ?: return null
             path = home + path.drop(1)
         }
         if (!path.startsWith("/")) {
@@ -140,11 +144,11 @@ data class AgentFileReference(
      * separator. A file inside the session reads from the session's location exactly as the
      * server spelled it, so it never starts another location for the same folder.
      */
-    private fun windowsTarget(directory: String?): Target? {
+    private fun windowsTarget(directory: String?, serverHome: String?): Target? {
         var path = this.path.replace('\\', '/')
         val base = directory?.let(::normalizedWindows)
         if (path.startsWith("~/") || path == "~") {
-            val home = home(directory) ?: return null
+            val home = home(directory) ?: serverHome ?: return null
             path = home + path.drop(1)
         } else if (path.startsWith("/") && base != null) {
             // `\tmp\a.log` is on the session's drive.
@@ -193,12 +197,11 @@ data class AgentFileReference(
 
         // MARK: Recognizing references
 
-        private val schemePrefix = Regex("^[A-Za-z][A-Za-z0-9+.-]*:(?!\\d+(?::\\d+)?$)")
+        private val schemePrefix = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
         private val windowsDriveInFileURL = Regex("^/[A-Za-z]:/")
-        private val lineAnchor = Regex("#L\\d+(?:-L?\\d+)?$")
         private val urlSchemePrefix = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")
         private val codeBreakers = Regex("[\\s()\\[\\]{}*+=<>|&^\"';,$`]")
-        private val colonLocation = Regex(":(\\d+)(?::\\d+)?$")
+        private val colonLocation = Regex(":(\\d+)(?::\\d+)?(?:-\\d+(?::\\d+)?)?$")
         private val anchorLocation = Regex("#L(\\d+)(?:-L?\\d+)?$")
         private val windowsAbsolute = Regex("^[A-Za-z]:[\\\\/]")
 
@@ -208,26 +211,35 @@ data class AgentFileReference(
          * queries are not files.
          */
         fun fromLink(destination: String): AgentFileReference? {
-            var value = destination.trim { it.isWhitespace() }.replace('\\', '/')
+            val value = destination.trim { it.isWhitespace() }.replace('\\', '/')
             if (value.isEmpty() || value.startsWith("#") || value.startsWith("?") || value.startsWith("//")) return null
-            if (value.lowercase().startsWith("file:")) {
+            val fragmentLine = value.substringAfter('#', "").let { anchorLocation.matchEntire("#$it") }?.groupValues?.get(1)?.toIntOrNull()
+            val isFileURL = value.lowercase().startsWith("file:")
+            val raw = if (isFileURL) {
                 val parsed = parseFileURL(value) ?: return null
                 if (parsed.first != null && parsed.first != "" && parsed.first != "localhost") return null
-                value = parsed.second
-                // `file:///C:/Users/kit/a.pdf` names a Windows path.
-                if (windowsDriveInFileURL.containsMatchIn(value)) value = value.drop(1)
-            } else if (!isWindowsAbsolute(value) && schemePrefix.containsMatchIn(value) && MachinePath.parse(value) == null) {
+                parsed.second
+            } else {
+                value.substringBefore('#').substringBefore('?')
+            }
+            val decodes = percentDecode(raw) != null
+            if (isFileURL && !decodes) return null
+            val colon = colonLocation.find(raw)
+            val encoded = if (colon != null) raw.substring(0, colon.range.first) else raw
+            var path = (if (decodes) percentDecode(encoded) ?: encoded else encoded).replace('\\', '/')
+            if (path.any { isControl(it) }) return null
+            // `file:///C:/Users/kit/a.pdf` names a Windows path.
+            if (isFileURL && windowsDriveInFileURL.containsMatchIn(path)) path = path.drop(1)
+            val machine = MachinePath.parse(path)
+            if (machine != null) {
+                if (isFileURL || machine.machine == "sandbox" || !raw.startsWith("${machine.machine}:")) return null
+            } else if (!isFileURL && !isWindowsAbsolute(path)) {
                 // A scheme, but not `SessionView.swift:42` (a dot is legal in schemes), a Windows
                 // drive (`C:/Users/kit/a.pdf`) or a machine path (`lnx:/home/kit/a.mp4`).
-                return null
-            } else {
-                // Keep a GitHub-style `#L42` for `withLocation`; drop other fragments.
-                val anchor = lineAnchor.find(value)?.value ?: ""
-                value = value.substringBefore('#').substringBefore('?')
-                value = (percentDecode(value) ?: value) + anchor
+                val scheme = schemePrefix.find(raw)?.value?.dropLast(1)
+                if (scheme != null && (colon == null || colon.range.first != scheme.length || ('.' !in scheme && scheme.lowercase() !in knownFileNames))) return null
             }
-            if (value.isEmpty() || value.any { isControl(it) }) return null
-            return withLocation(value)
+            return located(path, colon?.groupValues?.get(1)?.toIntOrNull() ?: fragmentLine)
         }
 
         /**
@@ -251,7 +263,7 @@ data class AgentFileReference(
             return reference
         }
 
-        /** Splits a trailing `:line` or `:line:col` (also `#L42`) off a path. */
+        /** Splits a trailing `:line`, `:line:col` or `:line-end` (also `#L42`) off a path. */
         fun withLocation(raw: String): AgentFileReference? {
             var path = raw
             var line: Int? = null
@@ -266,6 +278,10 @@ data class AgentFileReference(
                     path = path.substring(0, anchor.range.first)
                 }
             }
+            return located(path, line)
+        }
+
+        private fun located(path: String, line: Int?): AgentFileReference? {
             if (path.isEmpty() || path == "/" || path == "~" || path == "." || path == "..") return null
             return AgentFileReference(path, line)
         }
@@ -275,8 +291,8 @@ data class AgentFileReference(
             AttachmentFileType.fileExtension(name) in setOf("json", "map", "log", "lock", "env")
 
         /**
-         * `/Users/kit`, `/home/kit`, or (on Windows) `C:/Users/kit` from a session directory;
-         * the server's info doesn't report a home folder.
+         * `/Users/kit`, `/home/kit`, `/root`, `/var/root`, or (on Windows) `C:/Users/kit` from a
+         * session directory; the server's info doesn't report a home folder.
          */
         fun home(directory: String?): String? {
             if (directory == null) return null
@@ -288,6 +304,8 @@ data class AgentFileReference(
                 return "${parts[0]}/${parts[1]}/${parts[2]}"
             }
             val parts = directory.split('/').filter { it.isNotEmpty() }
+            if (parts.firstOrNull() == "root") return "/root"
+            if (parts.size >= 2 && parts[0] == "var" && parts[1] == "root") return "/var/root"
             if (parts.size < 2 || parts[0] !in setOf("Users", "home")) return null
             return "/${parts[0]}/${parts[1]}"
         }
@@ -490,7 +508,7 @@ data class AgentFileReference(
             }
         }
 
-        /** A `file:` URL's host and percent-decoded path (`URL.host`, `URL.path`), or null when it isn't one. */
+        /** A `file:` URL's host and still-encoded path. */
         private fun parseFileURL(value: String): Pair<String?, String>? {
             var rest = value.substring("file:".length)
             var host: String? = null
@@ -500,10 +518,7 @@ data class AgentFileReference(
                 host = rest.substring(0, end).substringAfterLast('@').substringBefore(':')
                 rest = rest.substring(end)
             }
-            val rawPath = rest.substringBefore('#').substringBefore('?')
-            // Characters a URL can't hold are encoded instead of failing.
-            val path = percentDecode(rawPath) ?: return null
-            return host to path
+            return host to rest.substringBefore('#').substringBefore('?')
         }
     }
 }

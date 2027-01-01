@@ -47,6 +47,22 @@
 
     <!-- Models › Provider -->
     <string name="settings_models_search_placeholder">Cari model</string>
+    <string name="settings_transcription_model">Model</string>
+    <string name="settings_transcription_variant">Varian</string>
+    <string name="settings_transcription_advanced">Maju</string>
+    <string name="settings_transcription_language">Bahasa</string>
+    <string name="settings_transcription_language_placeholder">Auto</string>
+    <string name="settings_transcription_language_footer">Petunjuk bahasa pilihan, seperti en atau zh. Biarkan kosong untuk mengesan secara automatik.</string>
+    <string name="settings_transcription_prompt">Arahan</string>
+    <string name="settings_transcription_prompt_placeholder">Nama, istilah atau konteks</string>
+    <string name="settings_transcription_prompt_footer">Memandu ejaan dan frasa. Konteks sesi terkini dan draf semasa anda ditambah secara automatik.</string>
+    <string name="settings_transcription_no_models">Tiada model serasi</string>
+    <string name="settings_transcription_no_models_description">Sambungkan model transkripsi atau model yang menyokong audio pada pelayan ini.</string>
+    <string name="settings_transcription_no_matching_models">Tiada model sepadan</string>
+    <string name="settings_transcription_model_missing">Pilih model</string>
+    <string name="settings_transcription_default_with_model">Lalai (%1$s)</string>
+    <string name="settings_transcription_no_server">Sambung ke pelayan untuk mengkonfigurasi imlak jarak jauh.</string>
+    <string name="settings_transcription_footer">Menghantar audio rakaman ke pelayan OpenCode yang disambungkan dan bukannya pengecam pertuturan pada peranti.</string>
     <string name="settings_models_show_provider">Tunjukkan %1$s</string>
 
     <!-- Notifications -->
@@ -64,6 +80,7 @@
     <string name="settings_sessions_composer_header">Ruang karang</string>
     <string name="settings_sessions_return_key_sends">Kekunci Enter menghantar</string>
     <string name="settings_sessions_dictation">Imlak</string>
+    <string name="settings_sessions_remote_dictation">Imlak jarak jauh</string>
     <string name="settings_sessions_send_voice_as_audio">Hantar Suara sebagai Audio</string>
     <string name="settings_sessions_audio_footer">Model yang serasi mendengar rakaman anda. Untuk mengedit teks, hentikan rakaman sebelum menghantar.</string>
     <string name="settings_sessions_transcript_header">Transkrip</string>
@@ -82,15 +99,10 @@
     <string name="settings_sessions_start_in_default_directory_footer">Sesi baharu bermula dalam %1$s, tempat pelayan dimulakan.</string>
     <string name="settings_sessions_start_in_default_directory_unknown_footer">Sesi baharu bermula dalam folder tempat pelayan dimulakan.</string>
     <string name="settings_sessions_start_in_recent_project_footer">Sesi baharu bermula dalam projek terakhir yang anda gunakan.</string>
-    <string name="settings_sessions_list_header">Senarai sesi</string>
-    <string name="settings_sessions_group_by">Kumpulkan mengikut</string>
-    <string name="settings_sessions_open_sessions">Sesi terbuka</string>
-    <string name="settings_sessions_open_sessions_footer">Sesi terbuka mengekalkan sesi yang anda buka di bahagian atas senarai sehingga anda menutupnya.</string>
-    <string name="settings_sessions_servers_header">Tunjukkan sesi dari</string>
-    <string name="settings_sessions_servers_footer">Senarai sesi juga menunjukkan sesi dari pelayan anda yang lain. Membuka satu sesi akan beralih ke pelayannya.</string>
-    <plurals name="settings_sessions_servers_show_all">
-        <item quantity="other">Tunjuk semua %1$d pelayan</item>
-    </plurals>
+    <string name="settings_sessions_open_at_launch">Buka semasa dilancarkan</string>
+    <string name="settings_sessions_open_at_launch_new_session">Sesi baharu</string>
+    <string name="settings_sessions_open_at_launch_last_session">Sesi terakhir</string>
+    <string name="settings_sessions_open_at_launch_footer">Apa yang dipaparkan aplikasi apabila anda membukanya, atau kembali selepas beberapa lama. Pilih sesi menggunakan Buka semasa dilancarkan dalam menunya.</string>
 
     <!-- Connections -->
     <string name="settings_connections_title">Sambungan</string>
@@ -314,4 +326,15 @@
     <string name="settings_pairing_point_camera">Halakan kamera anda ke kod QR</string>
     <string name="settings_pairing_paste_link">Tampal pautan pemasangan</string>
     <string name="settings_pairing_computer_hint">Pada komputer anda, buka Tetapan → Memasangkan dalam OpenCode, atau jalankan %1$s dalam terminal.</string>
+    <!-- Connection diagnosis: the error card's checks and Settings › Server's opt-in test. -->
+    <string name="settings_diagnosis_header">Diagnostik sambungan</string>
+    <string name="settings_diagnosis_footer">Menyemak rangkaian, DNS dan port %1$s ini untuk mencari apa yang menghalang sambungan.</string>
+    <string name="settings_diagnosis_test_connection">Uji sambungan</string>
+    <string name="settings_diagnosis_testing">Menguji sambungan…</string>
+    <string name="settings_diagnosis_test_again">Jalankan ujian semula</string>
+    <string name="settings_diagnosis_scan_new_code">Imbas kod QR baharu</string>
+    <string name="settings_diagnosis_retry">Cuba sambung semula</string>
+    <string name="settings_diagnosis_check_passed">Lulus</string>
+    <string name="settings_diagnosis_check_warning">Amaran</string>
+    <string name="settings_diagnosis_check_failed">Gagal</string>
 </resources>

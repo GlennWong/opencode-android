@@ -28,7 +28,6 @@ import ai.opencode.server.model.OpenCodeShell
 import ai.opencode.server.model.OpenCodeToolCall
 import ai.opencode.server.model.OpenCodeTranscriptItem
 import ai.opencode.server.model.OpenCodeCompaction
-import ai.opencode.server.model.SessionActivity
 import ai.opencode.server.model.SessionTitle
 import ai.opencode.server.model.isUntitled
 import ai.opencode.server.model.keepingFirstPrompt
@@ -185,7 +184,10 @@ fun State.updateDictation(transform: (DictationFeature.State) -> DictationFeatur
 val State.dictationPhase: DictationFeature.Phase get() = dictation.phase
 fun State.withDictationPhase(value: DictationFeature.Phase): State = updateDictation { it.copy(phase = value) }
 val State.dictationError: String? get() = dictation.error
-fun State.withDictationError(value: String?): State = updateDictation { it.copy(error = value) }
+fun State.withDictationError(value: String?): State = updateDictation {
+    if (value != null) it.copy(error = value, retry = null, isRetrying = false) else it.copy(error = null)
+}
+fun State.withDictationRetry(value: DictationFeature.FailedRecording?): State = updateDictation { it.copy(retry = value) }
 val State.dictationBase: String get() = dictation.base
 fun State.withDictationBase(value: String): State = updateDictation { it.copy(base = value) }
 val State.dictationRecording: Int get() = dictation.recording
@@ -405,12 +407,23 @@ val State.voiceCompaction: VoiceFeature.State.CompactionMark?
         return completedCompactionMark
     }
 
-/** Projects this screen's (or [targetScreen]'s) model pick, request state, and compaction onto the active call. */
+/** Whether the call on this screen's session or draft holds another waiting agent than the screen's. */
+val State.voiceAgentIsStale: Boolean
+    get() {
+        val voice = voice ?: return false
+        return voice.target.sessionID == session?.id && voice.pendingAgent != waitingAgent
+    }
+
+/** Projects this screen's (or [targetScreen]'s) model and agent picks, request state, and compaction onto the active call. */
 fun State.syncVoiceTarget(targetScreen: State? = null): State {
     val target = targetScreen ?: this
     var voice = voice ?: return this
     if (voice.target.sessionID != target.session?.id) return this
-    voice = voice.copy(pendingModel = target.sendModel, targetNeedsInput = target.hasPendingRequests)
+    voice = voice.copy(
+        pendingModel = target.sendModel,
+        pendingAgent = target.waitingAgent,
+        targetNeedsInput = target.hasPendingRequests,
+    )
     target.completedCompactionMark?.let { mark -> voice = voice.copy(compactions = voice.compactions + (mark.sessionID to mark.compactionID)) }
     return copy(voice = voice)
 }
@@ -490,17 +503,18 @@ val State.isRunning: Boolean get() = isAwaitingReply || isExternallyActive || is
  */
 val State.activeSubagents: List<OpenCodeSession>
     get() {
-        val selectedID = session?.id ?: return emptyList()
-        val parents = HashMap<String, String>()
-        for (member in familySessions) member.parentID?.let { parents[member.id] = it }
-        return familySessions.filter {
-            it.id != selectedID && selectedID in SessionActivity.ancestors(setOf(it.id), parents) &&
-                (it.id in activeFamilySessionIDs || (jobs.isNotEmpty() && subagentJobIDs(it.id, parents).isNotEmpty()))
-        }.sortedBy { it.id }
+        val isActive = activeSubagentFilter() ?: return emptyList()
+        return familySessions.filter(isActive).sortedBy { it.id }
     }
 
-val State.isBusy: Boolean get() = isRunning || activeSubagents.isNotEmpty()
-val State.hasBackgroundWork: Boolean get() = activeSubagents.isNotEmpty() || backgroundShells.isNotEmpty() || backgroundScripts.isNotEmpty()
+private val State.hasActiveSubagents: Boolean
+    get() {
+        val isActive = activeSubagentFilter() ?: return false
+        return familySessions.any(isActive)
+    }
+
+val State.isBusy: Boolean get() = isRunning || hasActiveSubagents
+val State.hasBackgroundWork: Boolean get() = hasActiveSubagents || backgroundShells.isNotEmpty() || backgroundScripts.isNotEmpty()
 
 val State.transcriptSubagents: Map<String, TranscriptSubagent>
     get() {

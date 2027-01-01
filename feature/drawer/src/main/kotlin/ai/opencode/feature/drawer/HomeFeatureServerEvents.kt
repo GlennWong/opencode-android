@@ -55,7 +55,7 @@ internal fun HomeFeature.reduceServerEvent(state: State, event: OpenCodeServerEv
             val supportByServer = shared(VoiceSharedKeys.serverVoiceSupportByServer)
             val serverID = state.server.persistenceID
             if (supportByServer.value[serverID] != null) supportByServer.update { it - serverID }
-            var s = state.copy(runChangesDuringRefresh = emptyMap())
+            var s = state.copy(runChangesDuringRefresh = emptyMap(), runningJobs = state.runningJobs.invalidated())
             val support = s.sessionDetail?.voice?.serverVoiceSupport
             if (support != null && support != ServerVoiceSupport.unknown) {
                 s = s.updatingDetail { it.copy(voice = it.voice?.copy(serverVoiceSupport = ServerVoiceSupport.unknown)) }
@@ -69,7 +69,7 @@ internal fun HomeFeature.reduceServerEvent(state: State, event: OpenCodeServerEv
                 Effect.none()
             }
             val refreshed = familyAndListRefresh(s)
-            return Reduced(refreshed.state, Effect.merge(refreshed.effect, voiceReconnect))
+            return Reduced(refreshed.state, Effect.merge(Effect.cancel(HomeFeature.CancelID.RunningJobs), refreshed.effect, voiceReconnect))
         }
 
         is OpenCodeServerEvent.SessionCreated -> {
@@ -188,10 +188,11 @@ internal fun HomeFeature.reduceServerEvent(state: State, event: OpenCodeServerEv
         }
 
         is OpenCodeServerEvent.JobUpdated -> {
+            val tracked = runningJobUpdated(state, event.job)
             val snapshots = state.sessionSnapshots.mapValues { (_, snapshot) -> snapshot.applying(event.job) }
-            val s = if (snapshots == state.sessionSnapshots) state else state.copy(sessionSnapshots = snapshots)
+            val s = if (snapshots == state.sessionSnapshots) tracked.state else tracked.state.copy(sessionSnapshots = snapshots)
             // Each screen keeps the jobs of its own tree.
-            return Reduced(s, forwardToScreens(s, SessionFeature.Action.JobUpdated(event.job)) { it.session != null })
+            return Reduced(s, Effect.merge(tracked.effect, forwardToScreens(s, SessionFeature.Action.JobUpdated(event.job)) { it.session != null }))
         }
 
         is OpenCodeServerEvent.GoalChanged -> {
@@ -240,7 +241,7 @@ internal fun HomeFeature.reduceServerEvent(state: State, event: OpenCodeServerEv
 
         is OpenCodeServerEvent.ExecutionEnded -> {
             val sessionID = event.sessionID
-            var s = state
+            var s = state.updatingSession(sessionID) { if (it.busyMilliseconds != null) it.copy(busyMilliseconds = null) else it }
             if (sessionID in s.activeSessionIDs) {
                 s = s.copy(activeSessionIDs = s.activeSessionIDs - sessionID).persistingSnapshot(dependency(HomeSnapshotDate).now())
             }
@@ -268,26 +269,7 @@ internal fun HomeFeature.reduceServerEvent(state: State, event: OpenCodeServerEv
             )
         }
 
-        is OpenCodeServerEvent.SessionRenamed -> {
-            val sessionID = event.sessionID
-            val title = event.title
-            val s = state.copy(
-                sessionSnapshots = state.sessionSnapshots.mapValues { (id, snapshot) ->
-                    snapshot.copy(
-                        session = if (id == sessionID) snapshot.session.copy(serverTitle = title) else snapshot.session,
-                        family = snapshot.family.map { if (it.id == sessionID) it.copy(serverTitle = title) else it },
-                    )
-                },
-            ).updatingSession(sessionID) { it.copy(serverTitle = title) }
-                .let { it.copy(sessionPages = it.sessionPages.renamingResult(sessionID, title)) }
-            val renamed = SessionFeature.Action.FamilySessionRenamed(sessionID, title)
-            val pushed = forwardToSubagentFamilies(s, sessionID, renamed)
-            val detail = s.sessionDetail
-            if (detail == null || (detail.familySessions.none { it.id == sessionID } && detail.voice?.target?.sessionID != sessionID)) {
-                return Reduced(s, pushed)
-            }
-            return Reduced(s, Effect.merge(sendToDetail(s, renamed), pushed))
-        }
+        is OpenCodeServerEvent.SessionRenamed -> return sessionRenamed(state, event.sessionID, event.title)
 
         is OpenCodeServerEvent.SessionDeleted -> {
             val sessionID = event.sessionID
@@ -396,6 +378,26 @@ internal fun HomeFeature.reduceServerEvent(state: State, event: OpenCodeServerEv
         OpenCodeServerEvent.CommandsChanged ->
             return Reduced(state, forwardToScreens(state, SessionFeature.Action.Autocomplete(ComposerAutocompleteAction.CommandsChanged)))
     }
+}
+
+/** A session's new title, everywhere Home shows it: the list, search, snapshots and open families. */
+internal fun HomeFeature.sessionRenamed(state: State, sessionID: String, title: String): HomeReduced {
+    val s = state.copy(
+        sessionSnapshots = state.sessionSnapshots.mapValues { (id, snapshot) ->
+            snapshot.copy(
+                session = if (id == sessionID) snapshot.session.copy(serverTitle = title) else snapshot.session,
+                family = snapshot.family.map { if (it.id == sessionID) it.copy(serverTitle = title) else it },
+            )
+        },
+    ).updatingSession(sessionID) { it.copy(serverTitle = title) }
+        .let { it.copy(sessionPages = it.sessionPages.renamingResult(sessionID, title)) }
+    val renamed = SessionFeature.Action.FamilySessionRenamed(sessionID, title)
+    val pushed = forwardToSubagentFamilies(s, sessionID, renamed)
+    val detail = s.sessionDetail
+    if (detail == null || (detail.familySessions.none { it.id == sessionID } && detail.voice?.target?.sessionID != sessionID)) {
+        return Reduced(s, pushed)
+    }
+    return Reduced(s, Effect.merge(sendToDetail(s, renamed), pushed))
 }
 
 /**

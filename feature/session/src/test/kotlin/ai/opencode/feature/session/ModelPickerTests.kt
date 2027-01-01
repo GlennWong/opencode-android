@@ -56,10 +56,10 @@ class ModelPickerTests {
     @Test
     fun bothPickersShareTheSearch() = sessionTest { h ->
         val sections = ModelPickerSection.sections(models = catalog, favorites = setOf(opus.id), filter = "anthropic opus")
-        assertEquals(listOf("Anthropic", "OpenRouter"), sections.map { it.title })
+        assertEquals(listOf("anthropic", "openrouter"), sections.map { it.title })
         val plain = h.state(model = null).copy(models = catalog, modelFilter = "anthropic opus")
         assertEquals(listOf(opus, routerOpus), plain.filteredModels)
-        assertEquals(listOf("Anthropic", "OpenRouter"), plain.modelPicker.modelSections.map { it.title })
+        assertEquals(listOf("anthropic", "openrouter"), plain.modelPicker.modelSections.map { it.title })
     }
 
     // MARK: Reducer
@@ -203,7 +203,12 @@ class ModelPickerTests {
         // request cleanly rather than returning `.none`.
         store.send(Action.ModelButtonTapped) { it.copy(activePicker = State.ActivePicker.model) }
         store.receive(Action.ModelsResponse::class) {
-            it.copy(isLoadingModels = false, models = listOf(cirrusZen, basalt), currentModel = cirrusZen.ref)
+            it.copy(
+                isLoadingModels = false,
+                models = listOf(cirrusZen, basalt),
+                currentModel = cirrusZen.ref,
+                agentSelection = it.agentSelection.copy(defaultModel = cirrusZen),
+            )
         }
         store.state.assertRemembersModelNames(listOf(cirrusZen, basalt))
         assertEquals(2, attempts.value)
@@ -242,7 +247,9 @@ class ModelPickerTests {
         store.send(Action.ModelsChanged)
         firstStarted.await()
         store.send(Action.ModelsChanged)
-        store.receive(Action.ModelsResponse::class) { it.copy(models = listOf(cirrusZen, basalt)) }
+        store.receive(Action.ModelsResponse::class) {
+            it.copy(models = listOf(cirrusZen, basalt), agentSelection = it.agentSelection.copy(defaultModel = cirrusZen))
+        }
         store.state.assertRemembersModelNames(listOf(cirrusZen, basalt))
         assertEquals(2, attempts.value)
         assertTrue(firstCancelled.value)
@@ -272,7 +279,12 @@ class ModelPickerTests {
         shouldFail.setValue(false)
         store.send(Action.ModelListOpened) { it.copy(isLoadingModels = true, modelsLoadError = null) }
         store.receive(Action.ModelsResponse::class) {
-            it.copy(isLoadingModels = false, models = listOf(cirrusZen), currentModel = cirrusZen.ref)
+            it.copy(
+                isLoadingModels = false,
+                models = listOf(cirrusZen),
+                currentModel = cirrusZen.ref,
+                agentSelection = it.agentSelection.copy(defaultModel = cirrusZen),
+            )
         }
         store.state.assertRemembersModelNames(listOf(cirrusZen))
     }

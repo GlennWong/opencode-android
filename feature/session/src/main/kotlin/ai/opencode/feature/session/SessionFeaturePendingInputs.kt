@@ -137,7 +137,11 @@ internal fun SessionFeature.reducePendingInputs(state: State, action: Action): R
             }
             val effects = mutableListOf(change)
             if (pick != null && pick == next.pendingModel) effects += applyQueuedPick(pick, session.id, next.server)
-            if (agentPick != null && agentPick == next.sendAgent) effects += applyQueuedAgentPick(agentPick, session.id, next.server)
+            if (agentPick != null && agentPick == next.sendAgent) {
+                val applied = applyQueuedAgentPick(agentPick, session.id, next)
+                next = applied.state
+                effects += applied.effect
+            }
             return Reduced(next, Effect.merge(effects))
         }
 
@@ -161,7 +165,7 @@ internal fun SessionFeature.reducePendingInputs(state: State, action: Action): R
             haptics.play(Haptic.tap)
             // Queued, it no longer switches the run; a waiting pick waits with it.
             next.pendingModel?.let { next = next.copy(queuedPicks = next.queuedPicks + (id to it)) }
-            waitingAgent(next)?.let { next = next.withQueuedAgentPicks(next.queuedAgentPicks + (id to it)) }
+            next.waitingAgent?.let { next = next.withQueuedAgentPicks(next.queuedAgentPicks + (id to it)) }
             return changeDelivery(id, OpenCodeDelivery.Queue, OpenCodeDelivery.Steer, session.id, next)
         }
 
@@ -481,7 +485,7 @@ private fun SessionFeature.restorePendingInputDelivery(restoring: OpenCodeDelive
     if (index >= 0) next = next.copy(queuedInputs = next.queuedInputs.toMutableList().also { it[index] = it[index].copy(delivery = restoring) })
     if (restoring == OpenCodeDelivery.Queue) {
         next.pendingModel?.let { next = next.copy(queuedPicks = next.queuedPicks + (inputID to it)) }
-        waitingAgent(next)?.let { next = next.withQueuedAgentPicks(next.queuedAgentPicks + (inputID to it)) }
+        next.waitingAgent?.let { next = next.withQueuedAgentPicks(next.queuedAgentPicks + (inputID to it)) }
     }
     return next
 }

@@ -45,6 +45,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -69,6 +70,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -87,6 +89,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -105,9 +108,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -146,8 +155,10 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.util.lerp
+import java.text.NumberFormat
 import java.time.Duration
 import java.time.Instant
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -166,6 +177,18 @@ import kotlinx.coroutines.launch
 
 // MARK: Anchor
 
+/** How much the capsules say. They share one line, so when it is too short for all their words the longest go first. */
+enum class CapsuleFit {
+    /** “1 subagent · 2 shells”, “Goal”, “btw”. */
+    full,
+
+    /** Background work is “3 background”. */
+    short,
+
+    /** Background work is its glyph and count, and the goal its glyph alone. */
+    shortest,
+}
+
 /**
  * The background-activity capsule's bounds, so the panel can open above it. Create one per session
  * screen with [rememberBackgroundWorkAnchor], mark the capsule's place with
@@ -178,6 +201,9 @@ class BackgroundWorkAnchor {
 
     /** The pill row the place stands in (root px): a panel wider than its capsule stays between its ends. */
     internal var row by mutableStateOf<Rect?>(null)
+
+    /** How much the capsule says in its place. */
+    internal var fit by mutableStateOf(CapsuleFit.full)
 
     /** The capsule's place as laid out now (read at draw time, after this frame's layout). */
     internal var coordinates: androidx.compose.ui.layout.LayoutCoordinates? = null
@@ -214,7 +240,7 @@ private class BackgroundActivityAnchorNode(var anchor: BackgroundWorkAnchor) : M
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         marked = coordinates
         anchor.coordinates = coordinates
-        // Not clipped: a capsule scrolled part of the way out of the pill row keeps its size.
+        // Not clipped: a capsule partly past the screen's edge keeps its size.
         anchor.bounds = Rect(coordinates.positionInRoot(), coordinates.size.toSize())
         anchor.row = coordinates.parentLayoutCoordinates?.boundsInRoot()
     }
@@ -248,6 +274,27 @@ object BackgroundWorkSummary {
         )
         return parts.reduceOrNull { a, b -> localized(R.string.session_background_work_summary, a, b) } ?: ""
     }
+
+    /** One kind of work keeps its own words beside the other capsules: “2 shells” is shorter. */
+    fun isShort(agents: Int, shells: Int, scripts: Int, fit: CapsuleFit): Boolean {
+        if (fit == CapsuleFit.full) return false
+        if (fit == CapsuleFit.shortest) return true
+        var kinds = 0
+        if (agents > 0) kinds += 1
+        if (shells > 0) kinds += 1
+        if (scripts > 0) kinds += 1
+        return kinds > 1
+    }
+
+    /** What the capsule says at this length. */
+    fun words(agents: Int, shells: Int, scripts: Int, fit: CapsuleFit): String {
+        val total = agents + shells + scripts
+        if (!isShort(agents, shells, scripts, fit)) return summary(agents, shells, scripts)
+        if (fit == CapsuleFit.shortest) return number(total)
+        return localizedPlural(R.plurals.session_background_work_total_count, total, total)
+    }
+
+    fun number(count: Int): String = NumberFormat.getIntegerInstance(appFormattingLocale()).format(count)
 }
 
 internal const val PILL_GLYPH_GAP = 5f
@@ -257,72 +304,60 @@ internal val countsStyle: TextStyle
 
 // MARK: Capsule
 
-/**
- * The background-work capsule's place in the composer pill row: its size, invisible. The capsule
- * itself is drawn, and tapped, in [BackgroundWorkPresentation] above, with its panel. Put
- * [backgroundActivityAnchor] on this.
- */
+/** The background-work capsule's size in the composer pill row at this length, invisible. [BackgroundWorkPresentation] draws the capsule. */
 @Composable
-fun BackgroundWorkCapsuleSpace(agents: Int, shells: Int, modifier: Modifier = Modifier, scripts: Int = 0) {
-    BackgroundWorkCapsuleLabel(
-        agents = agents,
-        shells = shells,
-        scripts = scripts,
-        modifier = modifier.padding(vertical = BackgroundWorkMotion.capsuleInset.dp).alpha(0f).clearAndSetSemantics { },
-        sizingOnly = true,
-    ) { Box(Modifier.width(18.dp)) }
-}
-
-/**
- * The capsule's glyph and counts, laid out like a composer pill's.
- *
- * @param sizingOnly An invisible layout copy: its counts don't roll.
- */
-@Composable
-fun BackgroundWorkCapsuleLabel(
-    agents: Int,
-    shells: Int,
-    modifier: Modifier = Modifier,
-    scripts: Int = 0,
-    sizingOnly: Boolean = false,
-    leading: @Composable () -> Unit,
-) {
-    CapsuleLabel(modifier, glyphWidth(agents, shells), leading) {
-        if (sizingOnly) {
-            Text(BackgroundWorkSummary.summary(agents, shells, scripts), style = countsStyle, maxLines = 1, softWrap = false)
-        } else {
-            BackgroundWorkCounts(agents, shells, Modifier.offset(y = BackgroundWorkTunables.countNudge.dp), scripts)
-        }
+fun BackgroundWorkCapsuleSpace(agents: Int, shells: Int, scripts: Int, fit: CapsuleFit) {
+    CapsuleLabel(
+        modifier = Modifier.padding(vertical = BackgroundWorkMotion.capsuleInset.dp).alpha(0f).clearAndSetSemantics { },
+        glyphWidth = glyphWidth(agents, shells, scripts, fit),
+        leading = { Box(Modifier.width(18.dp)) },
+    ) {
+        Text(BackgroundWorkSummary.words(agents, shells, scripts, fit), style = countsStyle, maxLines = 1, softWrap = false)
     }
 }
 
-/** A capsule's glyph and words, laid out like a composer pill's. */
+/**
+ * A capsule's glyph and words, laid out like a composer pill's.
+ *
+ * @param isGlyphOnly the words close, leaving the glyph in the middle.
+ */
 @Composable
-internal fun CapsuleLabel(modifier: Modifier, glyphWidth: Float, leading: @Composable () -> Unit, label: @Composable () -> Unit) {
+internal fun CapsuleLabel(
+    modifier: Modifier,
+    glyphWidth: Float,
+    leading: @Composable () -> Unit,
+    isGlyphOnly: Boolean = false,
+    label: @Composable () -> Unit,
+) {
     Row(
         // The glyph's ink as far from the surface's leading edge as from its top and bottom,
         // concentric with the capsule's end.
         modifier
             .heightIn(min = 34.dp)
-            .padding(start = BackgroundWorkTunables.glyphLeading.dp, end = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(PILL_GLYPH_GAP.dp),
+            .padding(horizontal = BackgroundWorkTunables.glyphLeading.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(glyphWidth.dp).clearAndSetSemantics { }, contentAlignment = Alignment.CenterStart) { leading() }
-        label()
+        Opening(!isGlyphOnly) {
+            Box(Modifier.padding(start = PILL_GLYPH_GAP.dp, end = (14f - BackgroundWorkTunables.glyphLeading).dp)) { label() }
+        }
     }
 }
 
 /** One 18 dp disc, or the orb and the shell disc side by side. */
-fun glyphWidth(agents: Int, shells: Int): Float = if (agents > 0 && shells > 0) 36 + BackgroundWorkTunables.pairGap else 18f
+private fun glyphWidth(agents: Int, shells: Int, scripts: Int, fit: CapsuleFit): Float {
+    val showsBoth = agents > 0 && shells > 0 && !BackgroundWorkSummary.isShort(agents, shells, scripts, fit)
+    return if (showsBoth) 36 + BackgroundWorkTunables.pairGap else 18f
+}
 
 /**
- * “1 subagent · 2 shells”, animated where it stands as the counts change: digits roll, a group,
- * or the dot between groups opens or closes its own width on the resize spring
- * while it fades and blurs, and the rest slides over. Under Reduce Motion the words cross-fade.
+ * “1 subagent · 2 shells”, “3 background” or “3”, animated where it stands as the counts or the
+ * length change: digits roll, a group, or the dot between groups opens or closes its own width on
+ * the resize spring while it fades and blurs, and the rest slides over. Under Reduce Motion the
+ * words cross-fade.
  */
 @Composable
-fun BackgroundWorkCounts(agents: Int, shells: Int, modifier: Modifier = Modifier, scripts: Int = 0) {
+private fun BackgroundWorkCounts(agents: Int, shells: Int, scripts: Int, fit: CapsuleFit, modifier: Modifier = Modifier) {
     val reduceMotion = rememberReduceMotion()
     // What a group last counted, shown while it closes.
     var lastAgents by remember { mutableIntStateOf(max(1, agents)) }
@@ -332,46 +367,53 @@ fun BackgroundWorkCounts(agents: Int, shells: Int, modifier: Modifier = Modifier
     if (shells > 0 && shells != lastShells) lastShells = shells
     if (scripts > 0 && scripts != lastScripts) lastScripts = scripts
     if (reduceMotion) {
-        Crossfade(BackgroundWorkSummary.summary(agents, shells, scripts), modifier, animationSpec = BackgroundWorkMotion.fade(), label = "BackgroundWorkCounts") {
+        Crossfade(BackgroundWorkSummary.words(agents, shells, scripts, fit), modifier, animationSpec = BackgroundWorkMotion.fade(), label = "BackgroundWorkCounts") {
             Text(it, style = countsStyle, maxLines = 1, softWrap = false)
         }
         return
     }
+    val isShort = BackgroundWorkSummary.isShort(agents, shells, scripts, fit)
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Opening(agents > 0) { CountGroup(if (agents > 0) agents else lastAgents, R.plurals.session_background_work_subagent_count) }
+        Opening(isShort) { CountGroup(agents + shells + scripts, R.plurals.session_background_work_total_count, showsNoun = fit != CapsuleFit.shortest) }
+        Opening(!isShort && agents > 0) { CountGroup(if (agents > 0) agents else lastAgents, R.plurals.session_background_work_subagent_count) }
         // Desktop's order: subagents · scripts · shells.
-        Opening(agents > 0 && scripts > 0) { Text(" · ", style = countsStyle, maxLines = 1, softWrap = false) }
-        Opening(scripts > 0) { CountGroup(if (scripts > 0) scripts else lastScripts, R.plurals.session_background_work_script_count) }
-        Opening((agents > 0 || scripts > 0) && shells > 0) { Text(" · ", style = countsStyle, maxLines = 1, softWrap = false) }
-        Opening(shells > 0) { CountGroup(if (shells > 0) shells else lastShells, R.plurals.session_background_work_shell_count) }
+        Opening(!isShort && agents > 0 && scripts > 0) { Text(" · ", style = countsStyle, maxLines = 1, softWrap = false) }
+        Opening(!isShort && scripts > 0) { CountGroup(if (scripts > 0) scripts else lastScripts, R.plurals.session_background_work_script_count) }
+        Opening(!isShort && (agents > 0 || scripts > 0) && shells > 0) { Text(" · ", style = countsStyle, maxLines = 1, softWrap = false) }
+        Opening(!isShort && shells > 0) { CountGroup(if (shells > 0) shells else lastShells, R.plurals.session_background_work_shell_count) }
     }
 }
 
 @Composable
-private fun CountGroup(count: Int, @PluralsRes textRes: Int) {
+private fun CountGroup(count: Int, @PluralsRes textRes: Int, showsNoun: Boolean = true) {
     // The whole phrase (“2 shells”) comes from the plural resource; the number inside it rolls.
     val text = pluralStringResource(textRes, count, count)
-    val number = count.toString()
+    val number = BackgroundWorkSummary.number(count)
     val numberAt = text.indexOf(number)
     Row(verticalAlignment = Alignment.CenterVertically) {
         if (numberAt < 0) {
-            Text(text, style = countsStyle, maxLines = 1, softWrap = false)
+            Text(if (showsNoun) text else number, style = countsStyle, maxLines = 1, softWrap = false)
             return@Row
         }
         val before = text.substring(0, numberAt)
         val after = text.substring(numberAt + number.length)
-        if (before.isNotEmpty()) Text(before, style = countsStyle, maxLines = 1, softWrap = false)
+        if (before.isNotEmpty()) Opening(showsNoun) { Text(before, style = countsStyle, maxLines = 1, softWrap = false) }
         RollingNumber(count, style = countsStyle)
-        if (after.isNotEmpty()) Text(after, style = countsStyle, maxLines = 1, softWrap = false)
+        if (after.isNotEmpty()) Opening(showsNoun) { Text(after, style = countsStyle, maxLines = 1, softWrap = false) }
     }
 }
 
 /**
  * Opens to its own width or closes to none, clipped to it, fading and blurring as it goes on
  * `swap`: quickly out, so what the clip crosses is already faint, and in a little behind the opening.
+ * Under Reduce Motion it only fades.
  */
 @Composable
 private fun Opening(isOpen: Boolean, content: @Composable () -> Unit) {
+    if (rememberReduceMotion()) {
+        AnimatedVisibility(isOpen, enter = fadeIn(BackgroundWorkMotion.fade()), exit = fadeOut(BackgroundWorkMotion.fade())) { content() }
+        return
+    }
     AnimatedVisibility(
         visible = isOpen,
         enter = expandHorizontally(BackgroundWorkMotion.resize(), expandFrom = Alignment.Start) +
@@ -403,6 +445,7 @@ fun BackgroundWorkGlyph(
     /** Held still (the session is covered). */
     isPaused: Boolean = false,
     scripts: List<BackgroundScript> = emptyList(),
+    showsShells: Boolean = true,
 ) {
     val reduceMotion = rememberReduceMotion()
     // Swapped in place as subagents come and go, like the words beside it. The disc's dot field
@@ -419,7 +462,7 @@ fun BackgroundWorkGlyph(
         AnimatedVisibility(agents.isEmpty() && shells.isEmpty() && scripts.isNotEmpty(), enter = swap.enter, exit = swap.exit) {
             AgentActivityGlyph(source = AgentActivitySource.Running, isPaused = isPaused)
         }
-        AnimatedVisibility(shells.isNotEmpty(), enter = swap.enter, exit = swap.exit) {
+        AnimatedVisibility(showsShells && shells.isNotEmpty(), enter = swap.enter, exit = swap.exit) {
             val ids = shells.map { it.id }
             ShellGlyph(
                 shellIDs = ids,
@@ -448,13 +491,19 @@ private class Retained<T> {
     var value: T? = null
 }
 
-private data class BackgroundWork(val agents: List<OpenCodeSession>, val shells: List<OpenCodeShell>, val scripts: List<BackgroundScript>)
+private data class BackgroundWork(
+    val agents: List<OpenCodeSession>,
+    val parents: Map<String, String>,
+    val idleSessionIDs: Set<String>,
+    val shells: List<OpenCodeShell>,
+    val scripts: List<BackgroundScript>,
+)
 
 /**
  * The background-work capsule and its panel. Wraps [content] (the session screen) and draws the
  * capsule in the place marked with [backgroundActivityAnchor], and the panel just above it.
  *
- * @param anchor the capsule's place, shared with [BackgroundWorkCapsuleSpace].
+ * @param anchor the capsule's place in the composer pill row.
  * @param sessionID the session shown; a change resets the panel at once (the drawer swaps sessions in place).
  * @param agents running subagents (`SessionFeature.State.activeSubagents`).
  * @param shells background shells (`SessionFeature.State.backgroundShells`).
@@ -484,7 +533,8 @@ fun BackgroundWorkPresentation(
     onOpenSubagent: (String) -> Unit,
     onOpenShell: (String) -> Unit,
     modifier: Modifier = Modifier,
-    capsuleModifier: Modifier = Modifier,
+    parents: Map<String, String> = emptyMap(),
+    idleSessionIDs: Set<String> = emptySet(),
     scripts: List<BackgroundScript> = emptyList(),
     onStopScript: (String) -> Unit = {},
     onStopSubagent: (String) -> Unit = {},
@@ -502,7 +552,7 @@ fun BackgroundWorkPresentation(
     CapsulePresentation(
         anchor = anchor,
         sessionID = sessionID,
-        value = if (hasWork) BackgroundWork(agents, shells, scripts) else null,
+        value = if (hasWork) BackgroundWork(agents, parents, idleSessionIDs, shells, scripts) else null,
         isPresented = isPresented,
         onPresentedChange = onPresentedChange,
         summary = { BackgroundWorkSummary.summary(it.agents, it.shells, it.scripts) },
@@ -510,13 +560,39 @@ fun BackgroundWorkPresentation(
         capsuleTag = "background-activity",
         panelTag = "background-work-panel",
         capsule = { work ->
-            BackgroundWorkCapsuleLabel(work.agents.size, work.shells.size, Modifier.clearAndSetSemantics { }, scripts = work.scripts.size) {
-                BackgroundWorkGlyph(work.agents, work.shells, waitingSessionIDs, probe, isPaused = isPaused, scripts = work.scripts)
+            val agentCount = work.agents.size
+            val shellCount = work.shells.size
+            val scriptCount = work.scripts.size
+            val glyphWidth by animateFloatAsState(
+                glyphWidth(agentCount, shellCount, scriptCount, anchor.fit),
+                if (rememberReduceMotion()) snap() else BackgroundWorkMotion.resize(),
+                label = "glyphWidth",
+            )
+            // Short, it has room for one mark: the subagents' orb before the shells' glyph.
+            val showsShells = agentCount == 0 || !BackgroundWorkSummary.isShort(agentCount, shellCount, scriptCount, anchor.fit)
+            CapsuleLabel(
+                Modifier.clearAndSetSemantics { },
+                glyphWidth = glyphWidth,
+                leading = {
+                    BackgroundWorkGlyph(
+                        work.agents,
+                        work.shells,
+                        waitingSessionIDs,
+                        probe,
+                        isPaused = isPaused,
+                        scripts = work.scripts,
+                        showsShells = showsShells,
+                    )
+                },
+            ) {
+                BackgroundWorkCounts(agentCount, shellCount, scriptCount, anchor.fit, Modifier.offset(y = BackgroundWorkTunables.countNudge.dp))
             }
         },
         panel = { work ->
             BackgroundWorkPanel(
                 agents = work.agents,
+                parents = work.parents,
+                idleSessionIDs = work.idleSessionIDs,
                 waitingSessionIDs = waitingSessionIDs,
                 shells = work.shells,
                 scripts = work.scripts,
@@ -544,7 +620,6 @@ fun BackgroundWorkPresentation(
             )
         },
         modifier = modifier,
-        capsuleModifier = capsuleModifier,
         isCovered = isCovered,
         inCall = inCall,
         transcript = transcript,
@@ -579,7 +654,6 @@ internal class CapsulePanelScope(
  * @param value what the capsule shows; null leaves no capsule, and closes the panel over what it last showed.
  * @param summary the capsule's content description.
  * @param showLabel what a tap on the capsule does, for TalkBack.
- * @param capsuleModifier the capsule's own gestures: a sideways drag scrolls the pill row.
  */
 @Composable
 internal fun <T : Any> CapsulePresentation(
@@ -595,7 +669,6 @@ internal fun <T : Any> CapsulePresentation(
     capsule: @Composable (T) -> Unit,
     panel: @Composable CapsulePanelScope.(T) -> Unit,
     modifier: Modifier = Modifier,
-    capsuleModifier: Modifier = Modifier,
     isCovered: Boolean = false,
     inCall: Boolean = false,
     transcript: TranscriptBorrowedDrag? = null,
@@ -819,7 +892,11 @@ internal fun <T : Any> CapsulePresentation(
         }
     }
 
-    Box(modifier.onGloballyPositioned { origin = it.positionInRoot(); overlayWidth = it.size.width.toFloat() }) {
+    // The capsule and the panel are placed at measured positions, which count from the left in every language.
+    Box(
+        modifier.onGloballyPositioned { origin = it.positionInRoot(); overlayWidth = it.size.width.toFloat() },
+        contentAlignment = AbsoluteAlignment.TopLeft,
+    ) {
         content()
 
         // The capsule's frame (dp, overlay-local), or while the panel is up or closing, where it last was.
@@ -965,7 +1042,7 @@ internal fun <T : Any> CapsulePresentation(
                 .then(
                     // A capsule fading with the work, or gone, takes no touch.
                     if (!hidden && capsuleShown) {
-                        capsuleModifier
+                        Modifier
                             // A vertical drag on the capsule scrolls the transcript.
                             .passesDragsToTranscript(transcript)
                             .clickable(onClickLabel = showLabel) {
@@ -983,7 +1060,8 @@ internal fun <T : Any> CapsulePresentation(
                 ),
             contentAlignment = Alignment.CenterStart,
         ) {
-            capsule(shown)
+            // At its own width, whatever the surface's is on the way to it.
+            Box(Modifier.wrapContentWidth(Alignment.Start, unbounded = true)) { capsule(shown) }
         }
 
         Box(
@@ -1273,6 +1351,8 @@ fun BackgroundWorkPanel(
     onOpenSubagent: (String) -> Unit,
     onOpenShell: (String) -> Unit,
     modifier: Modifier = Modifier,
+    parents: Map<String, String> = emptyMap(),
+    idleSessionIDs: Set<String> = emptySet(),
     scripts: List<BackgroundScript> = emptyList(),
     onStopScript: (String) -> Unit = {},
     onStopSubagent: (String) -> Unit = {},
@@ -1284,58 +1364,74 @@ fun BackgroundWorkPanel(
     animatesSize: Boolean = false,
     focusRequest: AccessibilityFocusRequest? = null,
 ) {
-    val firstID = agents.firstOrNull()?.id ?: scripts.firstOrNull()?.id ?: shells.firstOrNull()?.id
+    val treeRows = remember(agents, scripts, parents) { SubagentTree.rows(agents, parents, scripts) }
+    val firstKey = treeRows.firstOrNull()?.key ?: shells.firstOrNull()?.let { "shell:${it.id}" }
     val resize = if (animatesSize) Modifier.animateContentSize(BackgroundWorkMotion.resize(), Alignment.BottomStart) else Modifier
     Column(modifier.then(resize).width(IntrinsicSize.Max).widthIn(max = BackgroundWorkMotion.panelMaxWidth.dp).verticalScroll(scrollState).padding(BackgroundWorkRowMetrics.listPadding.dp)) {
-        for (agent in agents) {
-            key("subagent", agent.id) {
-                BackgroundWorkRow(
-                    title = agent.title,
-                    accessibilityHint = stringResource(R.string.session_background_work_open_subagent_label),
-                    onTap = { onOpenSubagent(agent.id) },
-                    stopLabel = stringResource(R.string.session_background_work_stop_subagent_label),
-                    onStop = { onStopSubagent(agent.id) },
-                    isStopping = agent.id in stoppingIDs,
-                    modifier = Modifier
-                        .testTag("background-subagent-${agent.id}")
-                        .then(if (agent.id == firstID) Modifier.accessibilityFocusRequest(focusRequest) else Modifier),
-                ) {
-                    val providerID = agent.model?.providerID
-                    if (providerID != null && ProviderIcon.assetName(providerID, null) != "provider-synthetic") {
-                        ProviderIcon(providerID, Modifier.size(16.dp), tint = OpenCodeTheme.colors.secondaryText)
-                    } else {
-                        AgentActivityGlyph(
-                            source = AgentActivitySource.Subagent(
-                                SubagentActivity(sessionID = agent.id, phase = SubagentActivity.Phase.running, needsInput = agent.id in waitingSessionIDs),
-                            ),
-                            isPaused = !isLive,
-                        )
+        for (row in treeRows) {
+            when (val entry = row.entry) {
+                is SubagentTreeEntry.Subagent -> {
+                    val agent = entry.session
+                    val isIdle = agent.id in idleSessionIDs
+                    key("subagent", agent.id) {
+                        BackgroundWorkRow(
+                            title = agent.title,
+                            accessibilityHint = stringResource(R.string.session_background_work_open_subagent_label),
+                            accessibilityState = row.parentTitle?.let { stringResource(R.string.session_background_work_subagent_of, it) },
+                            onTap = { onOpenSubagent(agent.id) },
+                            tree = row,
+                            isIdle = isIdle,
+                            stopLabel = stringResource(R.string.session_background_work_stop_subagent_label),
+                            onStop = { onStopSubagent(agent.id) },
+                            isStopping = agent.id in stoppingIDs,
+                            modifier = Modifier
+                                .testTag("background-subagent-${agent.id}")
+                                .then(if (row.key == firstKey) Modifier.accessibilityFocusRequest(focusRequest) else Modifier),
+                        ) {
+                            val providerID = agent.model?.providerID
+                            if (providerID != null && ProviderIcon.assetName(providerID, null) != "provider-synthetic") {
+                                val tint = if (isIdle) OpenCodeTheme.colors.tertiaryText else OpenCodeTheme.colors.secondaryText
+                                ProviderIcon(providerID, Modifier.size(16.dp), tint = tint)
+                            } else {
+                                val phase = if (isIdle) SubagentActivity.Phase.idle else SubagentActivity.Phase.running
+                                AgentActivityGlyph(
+                                    source = AgentActivitySource.Subagent(
+                                        SubagentActivity(sessionID = agent.id, phase = phase, needsInput = agent.id in waitingSessionIDs),
+                                    ),
+                                    isPaused = !isLive,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is SubagentTreeEntry.Script -> {
+                    val script = entry.script
+                    key("script", script.id) {
+                        val stopLabel = stringResource(R.string.session_background_work_stop_script_label)
+                        BackgroundWorkRow(
+                            title = script.label,
+                            isCommand = true,
+                            startedAt = script.startedAt,
+                            isLive = isLive,
+                            tree = row,
+                            accessibilityHint = stopLabel,
+                            onTap = null,
+                            stopLabel = stopLabel,
+                            onStop = { onStopScript(script.id) },
+                            isStopping = script.id in stoppingIDs,
+                            modifier = Modifier
+                                .testTag("background-script-${script.id}")
+                                .then(if (row.key == firstKey) Modifier.accessibilityFocusRequest(focusRequest) else Modifier),
+                        ) {
+                            RowGlyph(SFSymbol.ChevronLeftForwardslashChevronRight)
+                        }
                     }
                 }
             }
         }
-        for (script in scripts) {
-            key("script", script.id) {
-                val stopLabel = stringResource(R.string.session_background_work_stop_script_label)
-                BackgroundWorkRow(
-                    title = script.label,
-                    isCommand = true,
-                    startedAt = script.startedAt,
-                    isLive = isLive,
-                    accessibilityHint = stopLabel,
-                    onTap = null,
-                    stopLabel = stopLabel,
-                    onStop = { onStopScript(script.id) },
-                    isStopping = script.id in stoppingIDs,
-                    modifier = Modifier
-                        .testTag("background-script-${script.id}")
-                        .then(if (script.id == firstID) Modifier.accessibilityFocusRequest(focusRequest) else Modifier),
-                ) {
-                    RowGlyph(SFSymbol.ChevronLeftForwardslashChevronRight)
-                }
-            }
-        }
         for (shell in shells) {
+            val shellKey = "shell:${shell.id}"
             key("shell", shell.id) {
                 BackgroundWorkRow(
                     title = shell.title,
@@ -1349,13 +1445,240 @@ fun BackgroundWorkPanel(
                     isStopping = shell.id in stoppingIDs,
                     modifier = Modifier
                         .testTag("background-shell-${shell.id}")
-                        .then(if (shell.id == firstID) Modifier.accessibilityFocusRequest(focusRequest) else Modifier),
+                        .then(if (shellKey == firstKey) Modifier.accessibilityFocusRequest(focusRequest) else Modifier),
                 ) {
                     RowGlyph(SFSymbol.Terminal)
                 }
             }
         }
     }
+}
+
+internal sealed interface SubagentTreeEntry {
+    val id: String
+    val key: String
+    val title: String
+
+    data class Subagent(val session: OpenCodeSession) : SubagentTreeEntry {
+        override val id: String get() = session.id
+        override val key: String get() = "subagent:${session.id}"
+        override val title: String get() = session.title
+    }
+
+    data class Script(val script: BackgroundScript) : SubagentTreeEntry {
+        override val id: String get() = script.id
+        override val key: String get() = "script:${script.id}"
+        override val title: String get() = script.label
+    }
+}
+
+internal data class SubagentTreeRow(
+    val entry: SubagentTreeEntry,
+    val depth: Int,
+    val parentTitle: String?,
+    val ancestorContinues: List<Boolean>,
+    val hasFollowingSibling: Boolean,
+    val hasVisibleChildren: Boolean,
+) {
+    val id: String get() = entry.id
+    val key: String get() = entry.key
+    val visualDepth: Int get() = min(depth, MAX_VISUAL_DEPTH)
+    val drawsGuides: Boolean get() = visualDepth > 0 || hasVisibleChildren
+
+    companion object {
+        const val MAX_VISUAL_DEPTH = 4
+    }
+}
+
+internal object SubagentTree {
+    fun rows(
+        agents: List<OpenCodeSession>,
+        parents: Map<String, String> = emptyMap(),
+        scripts: List<BackgroundScript> = emptyList(),
+    ): List<SubagentTreeRow> {
+        if (agents.isEmpty() && scripts.isEmpty()) return emptyList()
+
+        val uniqueAgents = ArrayList<OpenCodeSession>(agents.size)
+        val listedAgentIDs = HashSet<String>(agents.size)
+        for (agent in agents) {
+            if (listedAgentIDs.add(agent.id)) uniqueAgents.add(agent)
+        }
+
+        val uniqueScripts = ArrayList<BackgroundScript>(scripts.size)
+        val listedScriptIDs = HashSet<String>(scripts.size)
+        for (script in scripts) {
+            if (listedScriptIDs.add(script.id)) uniqueScripts.add(script)
+        }
+
+        val roots = ArrayList<SubagentTreeEntry>(uniqueAgents.size + uniqueScripts.size)
+        val childrenByParent = HashMap<String, MutableList<SubagentTreeEntry>>()
+        for (agent in uniqueAgents) {
+            val entry = SubagentTreeEntry.Subagent(agent)
+            val parentKey = parentKeyFor(agent, listedAgentIDs, listedScriptIDs, parents)
+            if (parentKey != null) {
+                childrenByParent.getOrPut(parentKey) { ArrayList() }.add(entry)
+            } else {
+                roots.add(entry)
+            }
+        }
+        for (script in uniqueScripts) {
+            roots.add(SubagentTreeEntry.Script(script))
+        }
+
+        if (childrenByParent.isEmpty()) {
+            val flat = ArrayList<SubagentTreeRow>(roots.size)
+            for (entry in roots) {
+                flat.add(SubagentTreeRow(entry, 0, null, emptyList(), hasFollowingSibling = false, hasVisibleChildren = false))
+            }
+            return flat
+        }
+
+        val total = uniqueAgents.size + uniqueScripts.size
+        val orderedEntries = ArrayList<SubagentTreeEntry>(total)
+        val orderedDepths = IntArray(total)
+        val orderedParents = arrayOfNulls<String>(total)
+        val visited = HashSet<String>(total)
+
+        fun visit(entry: SubagentTreeEntry, depth: Int, parentTitle: String?) {
+            if (!visited.add(entry.key)) return
+            val index = orderedEntries.size
+            orderedEntries.add(entry)
+            orderedDepths[index] = depth
+            orderedParents[index] = parentTitle
+            val children = childrenByParent[entry.key] ?: return
+            for (child in children) {
+                visit(child, depth + 1, entry.title)
+            }
+        }
+
+        for (root in roots) visit(root, 0, null)
+        // Keep every subagent visible even if malformed parent links form a cycle.
+        for (agent in uniqueAgents) {
+            val entry = SubagentTreeEntry.Subagent(agent)
+            if (entry.key !in visited) visit(entry, 0, null)
+        }
+
+        val count = orderedEntries.size
+        val visualDepths = IntArray(count) { min(orderedDepths[it], SubagentTreeRow.MAX_VISUAL_DEPTH) }
+        val result = ArrayList<SubagentTreeRow>(count)
+        for (index in 0 until count) {
+            val visualDepth = visualDepths[index]
+            val hasVisibleChildren = index + 1 < count && visualDepths[index + 1] == visualDepth + 1
+            val ancestorContinues = if (visualDepth > 1) {
+                val list = ArrayList<Boolean>(visualDepth - 1)
+                for (column in 0 until visualDepth - 1) {
+                    list.add(continuesBelow(visualDepths, index, column))
+                }
+                list
+            } else {
+                emptyList()
+            }
+            val hasFollowingSibling = visualDepth > 0 && continuesBelow(visualDepths, index, visualDepth - 1)
+            result.add(
+                SubagentTreeRow(
+                    entry = orderedEntries[index],
+                    depth = orderedDepths[index],
+                    parentTitle = orderedParents[index],
+                    ancestorContinues = ancestorContinues,
+                    hasFollowingSibling = hasFollowingSibling,
+                    hasVisibleChildren = hasVisibleChildren,
+                ),
+            )
+        }
+        return result
+    }
+
+    private fun parentKeyFor(
+        agent: OpenCodeSession,
+        listedAgentIDs: Set<String>,
+        listedScriptIDs: Set<String>,
+        parents: Map<String, String>,
+    ): String? {
+        val runID = agent.codemodeRunID
+        if (runID != null && runID in listedScriptIDs) return "script:$runID"
+        var current = agent.parentID ?: parents[agent.id]
+        val visited = HashSet<String>()
+        visited.add(agent.id)
+        while (current != null && visited.add(current)) {
+            if (current in listedAgentIDs) return "subagent:$current"
+            current = parents[current]
+        }
+        return null
+    }
+
+    private fun continuesBelow(visualDepths: IntArray, index: Int, column: Int): Boolean {
+        var next = index + 1
+        while (next < visualDepths.size && visualDepths[next] > column) {
+            if (visualDepths[next] == column + 1) return true
+            next += 1
+        }
+        return false
+    }
+}
+
+private object SubagentTreeGuideMetrics {
+    const val glyphWidth = 18f
+    const val indentStep = 20f
+    const val lineWidth = 1f
+    const val cornerRadius = 5f
+    const val armLength = 8f
+    const val stemTopOffset = 12f
+}
+
+private fun DrawScope.drawSubagentTreeGuides(row: SubagentTreeRow, color: Color) {
+    val strokeWidth = max(1f, SubagentTreeGuideMetrics.lineWidth.dp.toPx().roundToInt().toFloat())
+    val half = strokeWidth / 2f
+    fun snap(value: Float): Float = floor(value - half) + half
+    val leadingPx = BackgroundWorkRowMetrics.leading.dp.toPx()
+    val glyphHalfPx = SubagentTreeGuideMetrics.glyphWidth.dp.toPx() / 2f
+    val indentPx = SubagentTreeGuideMetrics.indentStep.dp.toPx()
+    fun trunkX(column: Int): Float = snap(leadingPx + glyphHalfPx + column * indentPx)
+    val midY = snap(size.height / 2f)
+    val bleed = strokeWidth
+    val path = Path()
+
+    for (column in row.ancestorContinues.indices) {
+        if (!row.ancestorContinues[column]) continue
+        val x = trunkX(column)
+        path.moveTo(x, -bleed)
+        path.lineTo(x, size.height + bleed)
+    }
+
+    val depth = row.visualDepth
+    if (depth > 0) {
+        val x = trunkX(depth - 1)
+        val armLengthPx = SubagentTreeGuideMetrics.armLength.dp.toPx()
+        val armEnd = x + armLengthPx
+        val radius = min(SubagentTreeGuideMetrics.cornerRadius.dp.toPx(), min(armLengthPx, max(0f, midY)))
+        if (row.hasFollowingSibling) {
+            path.moveTo(x, -bleed)
+            path.lineTo(x, size.height + bleed)
+            path.moveTo(x, midY - radius)
+        } else {
+            path.moveTo(x, -bleed)
+            path.lineTo(x, midY - radius)
+        }
+        if (radius > 0f) {
+            path.arcTo(
+                rect = Rect(x, midY - 2f * radius, x + 2f * radius, midY),
+                startAngleDegrees = 180f,
+                sweepAngleDegrees = -90f,
+                forceMoveTo = false,
+            )
+        }
+        path.lineTo(armEnd, midY)
+    }
+
+    if (row.hasVisibleChildren) {
+        val x = trunkX(depth)
+        val stemTop = midY + SubagentTreeGuideMetrics.stemTopOffset.dp.toPx()
+        if (stemTop < size.height) {
+            path.moveTo(x, stemTop)
+            path.lineTo(x, size.height + bleed)
+        }
+    }
+
+    drawPath(path, color = color, style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
 
 private object BackgroundWorkRowMetrics {
@@ -1373,6 +1696,9 @@ private fun BackgroundWorkRow(
     accessibilityHint: String,
     onTap: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    accessibilityState: String? = null,
+    tree: SubagentTreeRow? = null,
+    isIdle: Boolean = false,
     isCommand: Boolean = false,
     startedAt: Instant? = null,
     isLive: Boolean = true,
@@ -1381,14 +1707,33 @@ private fun BackgroundWorkRow(
     isStopping: Boolean = false,
     leading: @Composable () -> Unit,
 ) {
+    val drawsGuides = tree != null && tree.drawsGuides
+    val guideColor = if (drawsGuides) OpenCodeTheme.colors.rowDivider.compositeOver(OpenCodeSurfaces.color) else Color.Unspecified
+    val startPadding = BackgroundWorkRowMetrics.leading + (tree?.visualDepth ?: 0) * SubagentTreeGuideMetrics.indentStep
     Row(
         modifier
             .fillMaxWidth()
             .heightIn(min = BackgroundWorkRowMetrics.rowHeight.dp)
+            .then(
+                if (drawsGuides) {
+                    Modifier.drawBehind {
+                        clipRect {
+                            if (layoutDirection == LayoutDirection.Rtl) {
+                                scale(scaleX = -1f, scaleY = 1f) { drawSubagentTreeGuides(tree, guideColor) }
+                            } else {
+                                drawSubagentTreeGuides(tree, guideColor)
+                            }
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .clip(RoundedCornerShape(OpenCodeRadius.sm))
             .then(if (onTap != null) Modifier.clickable(role = Role.Button, onClickLabel = accessibilityHint, onClick = onTap) else Modifier)
             .semantics(mergeDescendants = true) {
                 contentDescription = title
+                if (accessibilityState != null) stateDescription = accessibilityState
                 if (onTap != null) {
                     onClick(label = accessibilityHint) { onTap(); true }
                     if (onStop != null && stopLabel != null && !isStopping) {
@@ -1398,14 +1743,15 @@ private fun BackgroundWorkRow(
                     onClick(label = stopLabel ?: accessibilityHint) { onStop(); true }
                 }
             }
-            .padding(start = BackgroundWorkRowMetrics.leading.dp),
+            .padding(start = startPadding.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(18.dp).clearAndSetSemantics { }, contentAlignment = Alignment.Center) { leading() }
+        Box(Modifier.width(SubagentTreeGuideMetrics.glyphWidth.dp).clearAndSetSemantics { }, contentAlignment = Alignment.Center) { leading() }
         Spacer(Modifier.width(PILL_GLYPH_GAP.dp))
         Text(
             title,
             style = if (isCommand) OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace) else OpenCodeTextStyles.subheadline,
+            color = if (isIdle) OpenCodeTheme.colors.secondaryText else Color.Unspecified,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).clearAndSetSemantics { },
@@ -1426,7 +1772,8 @@ private fun BackgroundWorkRow(
                 onClick = onStop,
                 isBusy = isStopping,
                 // The row's semantics carry Open's custom Stop action; a script row's own Stop stays its button.
-                modifier = if (onTap != null) Modifier.clearAndSetSemantics { } else Modifier,
+                modifier = (if (onTap != null) Modifier.clearAndSetSemantics { } else Modifier)
+                    .then(if (isIdle) Modifier.alpha(0.6f) else Modifier),
             )
         }
     }

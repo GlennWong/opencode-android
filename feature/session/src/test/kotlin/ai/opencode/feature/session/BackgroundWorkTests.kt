@@ -6,6 +6,9 @@ import ai.opencode.core.dependencies.ImmediateClock
 import ai.opencode.core.dependencies.PasteboardClient
 import ai.opencode.core.dependencies.TestClock
 import ai.opencode.core.dependencies.UuidClient
+import ai.opencode.core.store.Reduced
+import ai.opencode.core.store.Reducer
+import ai.opencode.core.store.Store
 import ai.opencode.core.store.TestStore
 import ai.opencode.core.ui.OpenCodeAppTheme
 import ai.opencode.feature.session.SessionFeature.Action
@@ -37,12 +40,18 @@ import ai.opencode.server.model.OpenCodeTranscriptItem
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import org.junit.Assert.assertEquals
@@ -1069,7 +1078,7 @@ class BackgroundWorkTests {
         val failed = pending.copy(isFailed = true, failure = "Down", isUnread = true)
         val store = h.store(h.state().copy(sideQuestions = listOf(pending)))
         store.send(Action.SideQuestionFinished("q", answer = null, failure = "Down")) { it.copy(sideQuestions = listOf(failed)) }
-        assertEquals(SideQuestionMark.Shape.failed, store.state.sideQuestions.summary?.look?.shape)
+        assertEquals(SideQuestionMark.Shape.failed, store.state.sideQuestions.look?.shape)
         val retry = failed.copy(isFailed = false, isUnread = false)
         store.send(Action.SideQuestionRetryTapped("q")) { it.copy(sideQuestions = listOf(retry)) }
         store.receive(Action.Delegate(SessionFeature.Delegate.AnswerSideQuestion(session.id, retry)))
@@ -1187,6 +1196,106 @@ class BackgroundWorkTests {
         }
     }
 
+    private fun subagent(id: String, title: String, parentID: String, codemodeRunID: String? = null) =
+        OpenCodeSession(
+            id = id,
+            serverTitle = title,
+            projectID = "p",
+            directory = "/p",
+            updatedAt = Instant.EPOCH,
+            parentID = parentID,
+            codemodeRunID = codemodeRunID,
+        )
+
+    @Test fun subagentTreeKeepsFlatListsUnchanged() {
+        val a = subagent(id = "ses_1", title = "First", parentID = "ses_root")
+        val b = subagent(id = "ses_2", title = "Second", parentID = "ses_root")
+        val rows = SubagentTree.rows(listOf(a, b))
+        assertEquals(listOf("ses_1", "ses_2"), rows.map { it.id })
+        assertTrue(rows.all { it.depth == 0 && !it.drawsGuides && it.parentTitle == null })
+        assertTrue(SubagentTree.rows(emptyList()).isEmpty())
+    }
+
+    @Test fun subagentTreeOrdersNestedRowsDepthFirstWithRails() {
+        val top0 = subagent(id = "ses_1", title = "Top A", parentID = "ses_root")
+        val top1 = subagent(id = "ses_2", title = "Top B", parentID = "ses_root")
+        val top2 = subagent(id = "ses_3", title = "Top C", parentID = "ses_root")
+        val child0 = subagent(id = "ses_4", title = "Child A1", parentID = top0.id)
+        val grand0 = subagent(id = "ses_5", title = "Grand A1a", parentID = child0.id)
+        val child0b = subagent(id = "ses_6", title = "Child A2", parentID = top0.id)
+        val child1 = subagent(id = "ses_7", title = "Child B1", parentID = top1.id)
+
+        val rows = SubagentTree.rows(listOf(top0, top1, top2, child0, grand0, child0b, child1))
+        assertEquals(listOf("ses_1", "ses_4", "ses_5", "ses_6", "ses_2", "ses_7", "ses_3"), rows.map { it.id })
+        assertEquals(listOf(0, 1, 2, 1, 0, 1, 0), rows.map { it.depth })
+        assertEquals(listOf(null, "Top A", "Child A1", "Top A", null, "Top B", null), rows.map { it.parentTitle })
+        assertEquals(listOf(true, true, false, false, true, false, false), rows.map { it.hasVisibleChildren })
+        assertEquals(listOf(false, true, false, false, false, false, false), rows.map { it.hasFollowingSibling })
+        assertEquals(
+            listOf(emptyList(), emptyList(), listOf(true), emptyList(), emptyList(), emptyList(), emptyList()),
+            rows.map { it.ancestorContinues },
+        )
+    }
+
+    @Test fun subagentTreeSkipsUnlistedIntermediateParentsAndHandlesOrphans() {
+        val top = subagent(id = "ses_top", title = "Orchestrator", parentID = "ses_root")
+        val grand = subagent(id = "ses_grand", title = "Worker", parentID = "ses_idle_mid")
+        val orphan = subagent(id = "ses_orphan", title = "Standalone", parentID = "ses_idle_top")
+        val parents = mapOf(
+            "ses_top" to "ses_root",
+            "ses_idle_mid" to "ses_top",
+            "ses_grand" to "ses_idle_mid",
+            "ses_idle_top" to "ses_root",
+            "ses_orphan" to "ses_idle_top",
+        )
+        val rows = SubagentTree.rows(listOf(grand, orphan, top), parents = parents)
+        assertEquals(listOf("ses_orphan", "ses_top", "ses_grand"), rows.map { it.id })
+        assertEquals(listOf(0, 0, 1), rows.map { it.depth })
+        assertEquals("Orchestrator", rows[2].parentTitle)
+        assertFalse(rows[0].drawsGuides)
+        assertTrue(rows[1].hasVisibleChildren)
+    }
+
+    @Test fun subagentTreeCapsVisualDepthWithoutBreakingRailsAndSurvivesCycles() {
+        val d0 = subagent(id = "s0", title = "0", parentID = "root")
+        val d1 = subagent(id = "s1", title = "1", parentID = "s0")
+        val d2 = subagent(id = "s2", title = "2", parentID = "s1")
+        val d3 = subagent(id = "s3", title = "3", parentID = "s2")
+        val d4 = subagent(id = "s4", title = "4", parentID = "s3")
+        val d5 = subagent(id = "s5", title = "5", parentID = "s4")
+        val d4b = subagent(id = "s6", title = "4b", parentID = "s3")
+        val rows = SubagentTree.rows(listOf(d0, d1, d2, d3, d4, d5, d4b))
+        assertEquals(listOf(0, 1, 2, 3, 4, 4, 4), rows.map { it.visualDepth })
+        assertFalse(rows[4].hasVisibleChildren)
+        assertTrue(rows[4].hasFollowingSibling)
+        assertTrue(rows[5].hasFollowingSibling)
+        assertFalse(rows[6].hasFollowingSibling)
+        assertEquals(5, rows[5].depth)
+
+        val c1 = subagent(id = "c1", title = "Cycle 1", parentID = "c2")
+        val c2 = subagent(id = "c2", title = "Cycle 2", parentID = "c1")
+        val cycled = SubagentTree.rows(listOf(c1, c2))
+        assertEquals(listOf("c1", "c2"), cycled.map { it.id })
+        assertEquals(listOf(0, 1), cycled.map { it.depth })
+    }
+
+    @Test fun subagentTreeNestsScriptSpawnedAgentsUnderTheirScript() {
+        val top = subagent(id = "ses_top", title = "Review", parentID = "ses_root")
+        val worker1 = subagent(id = "ses_w1", title = "Docs worker", parentID = "ses_root", codemodeRunID = "cm_1")
+        val worker2 = subagent(id = "ses_w2", title = "Tests worker", parentID = "ses_root", codemodeRunID = "cm_1")
+        val helper = subagent(id = "ses_h1", title = "Check links", parentID = worker1.id)
+        val foreground = subagent(id = "ses_fg", title = "Quick scan", parentID = top.id, codemodeRunID = "cm_unlisted")
+        val script = BackgroundScript(id = "cm_1", label = "const w = await agent.start()", startedAt = Instant.EPOCH)
+
+        val rows = SubagentTree.rows(listOf(worker1, top, helper, worker2, foreground), scripts = listOf(script))
+        assertEquals(listOf("ses_top", "ses_fg", "cm_1", "ses_w1", "ses_h1", "ses_w2"), rows.map { it.id })
+        assertEquals(listOf(0, 1, 0, 1, 2, 1), rows.map { it.depth })
+        assertEquals(listOf(null, "Review", null, script.label, "Docs worker", script.label), rows.map { it.parentTitle })
+        assertEquals(listOf(true, false, true, true, false, false), rows.map { it.hasVisibleChildren })
+        assertEquals(listOf(false, false, false, true, false, false), rows.map { it.hasFollowingSibling })
+        assertEquals(listOf(true), rows[4].ancestorContinues)
+    }
+
     // endregion
 
     // endregion
@@ -1221,5 +1330,54 @@ class BackgroundWorkPanelViewTests {
         view.disposeComposition()
         controller.pause().stop().destroy()
         shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    /** 1 subagent and 2 shells beside a goal and a side question: too wide in full, so they say less and all of it stays on screen. */
+    @Test @Config(qualifiers = "w360dp-h800dp-xhdpi")
+    fun theCapsulesShortenToStayOnOneRow() {
+        val child = OpenCodeSession(id = "ses_child", serverTitle = "Child", projectID = "p", directory = "/project", parentID = session.id, updatedAt = Instant.EPOCH)
+        val shells = listOf("sh_1", "sh_2").map { OpenCodeShell(id = it, command = "bun dev", sessionID = session.id, isListed = true) }
+        val full = SessionFeature.State.session(server, session, cachedItems = emptyList(), isRunning = false).copy(
+            familySessions = listOf(session, child),
+            activeFamilySessionIDs = setOf(child.id),
+            shells = shells,
+            goal = OpenCodeGoal(objective = "Ship it", status = OpenCodeGoal.Status.Active),
+            sideQuestions = listOf(SideQuestion(id = "q", question = "Why?", askedAt = 0.seconds)),
+        )
+        assertEquals(1, full.activeSubagents.size)
+        assertEquals(2, full.backgroundShells.size)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val store = Store(full, Reducer<SessionFeature.State, Action> { state, _ -> Reduced(state) }, scope = scope)
+        val background = BackgroundWorkAnchor()
+        val goal = BackgroundWorkAnchor()
+        val sideQuestions = BackgroundWorkAnchor()
+        val host = SessionComposerHost()
+        host.backgroundWorkAnchor = background
+        host.goalAnchor = goal
+        host.sideQuestionsAnchor = sideQuestions
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val view = ComposeView(controller.get())
+        controller.get().setContentView(view)
+        try {
+            view.setContent {
+                OpenCodeAppTheme {
+                    CompositionLocalProvider(LocalSessionComposerHost provides host) {
+                        // Robolectric's letters are far narrower than a phone's, so the row is too.
+                        Box(Modifier.padding(end = 144.dp)) { SessionComposer(store) }
+                    }
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+            assertEquals(CapsuleFit.short, background.fit)
+            assertTrue(background.bounds!!.right < goal.bounds!!.left)
+            assertTrue(goal.bounds!!.right < sideQuestions.bounds!!.left)
+            assertEquals(background.bounds!!.top, sideQuestions.bounds!!.top)
+            assertTrue(sideQuestions.bounds!!.right <= sideQuestions.row!!.right)
+        } finally {
+            view.disposeComposition()
+            controller.pause().stop().destroy()
+            scope.cancel()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
     }
 }

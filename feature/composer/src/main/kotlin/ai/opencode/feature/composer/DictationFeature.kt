@@ -3,10 +3,12 @@ package ai.opencode.feature.composer
 import ai.opencode.core.dependencies.Dependency
 import ai.opencode.core.haptics.Haptic
 import ai.opencode.core.haptics.HapticsClient
+import ai.opencode.core.log.AppLog
 import ai.opencode.core.store.Effect
 import ai.opencode.core.store.Reduced
 import ai.opencode.core.store.Reducer
 import ai.opencode.core.store.cancellable
+import ai.opencode.core.strings.localized
 import ai.opencode.server.model.OpenCodeDelivery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +75,16 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
 
     data class Discarded(val recording: Int, val press: Int)
 
+    data class FailedRecording(
+        val audioFile: String,
+        val delivery: OpenCodeDelivery?,
+        val base: String,
+        val sessionID: String?,
+        val isAnsweringRequest: Boolean,
+        val directory: String?,
+        val draft: String,
+    )
+
     data class Carried(
         val phase: Phase,
         val recording: Int,
@@ -113,7 +125,10 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
         val sendPending: Boolean = false,
         /** An answer's recording carried from the last screen, to be discarded when this screen's task starts. */
         val discarded: Discarded? = null,
+        val retry: FailedRecording? = null,
+        val isRetrying: Boolean = false,
     ) {
+        val canRetry: Boolean get() = retry != null && !isRetrying
         val isDictating: Boolean get() = phase == Phase.Preparing || phase == Phase.Recording
         val isPreparing: Boolean get() = phase == Phase.Preparing
         val isFinishing: Boolean get() = phase is Phase.Finishing
@@ -163,7 +178,8 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
             var next = this
             val phase = phase
             if (phase is Phase.Finishing && phase.send != null) next = next.copy(phase = Phase.Finishing(send = null))
-            return next.copy(sending = next.sending?.copy(keepsAsDraft = true))
+            next = next.copy(sending = next.sending?.copy(keepsAsDraft = true))
+            return next.copy(retry = next.retry?.let { failed -> if (next.isRetrying) failed.copy(delivery = null) else failed })
         }
 
         companion object {
@@ -214,14 +230,22 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
 
         /** Tapped × on the composer's error. */
         data object ErrorDismissed : Action
+        data object RetryTapped : Action
+        data class RetryFinished(val text: String?, val errorMessage: String?, val canRetry: Boolean = true) : Action
         data object Ready : Action
         data class Updated(val transcript: String, val recording: Int = 0) : Action
-        data class Stopped(val errorMessage: String?, val recording: Int = 0, val audio: ByteArray? = null) : Action {
-            override fun toString() = "Stopped(recording=$recording, errorMessage=$errorMessage, audioBytes=${audio?.size})"
+        data class Stopped(
+            val errorMessage: String?,
+            val recording: Int = 0,
+            val audio: ByteArray? = null,
+            val retryFile: String? = null,
+        ) : Action {
+            override fun toString() = "Stopped(recording=$recording, errorMessage=$errorMessage, audioBytes=${audio?.size}, hasRetry=${retryFile != null})"
         }
     }
 
     data class CancelID(val recording: Int)
+    data object RetryCancelID
 
     private val dictation by Dependency(DictationClient)
     private val haptics by Dependency(HapticsClient)
@@ -276,7 +300,13 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
                 return finish(state, send = delivery, dictation = dictation)
             }
 
-            Action.ErrorDismissed -> return Reduced(state.copy(error = null))
+            Action.ErrorDismissed -> {
+                if (state.retry == null && !state.isRetrying) return Reduced(state.copy(error = null))
+                val file = state.retry?.audioFile
+                val delete = if (file != null) Effect.run<Action> { withContext(Dispatchers.IO) { dictation.deleteRetry(file) } } else Effect.none()
+                val cancel: Effect<Action> = if (state.isRetrying) Effect.cancel(RetryCancelID) else Effect.none()
+                return Reduced(state.copy(error = null, retry = null, isRetrying = false), Effect.merge(cancel, delete))
+            }
 
             Action.Ready -> {
                 if (state.phase != Phase.Preparing) return Reduced(state)
@@ -294,7 +324,8 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
                 return Reduced(state)
             }
 
-            Action.MicTapped, Action.MicPressBegan, Action.MicPressReleased, Action.MicPressCancelled, is Action.Stopped ->
+            Action.MicTapped, Action.MicPressBegan, Action.MicPressReleased, Action.MicPressCancelled,
+            Action.RetryTapped, is Action.RetryFinished, is Action.Stopped ->
                 return Reduced(state)
         }
     }
@@ -303,18 +334,35 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
      * Starts a recording after [draft]'s typed text. The mic starts now, from the
      * touch (`DictationClient.begin`); the effect only adopts the press's recording.
      */
-    fun start(state: State, draft: String, dictation: DictationClient, capturesAudio: Boolean = false): Reduced<State, Action> {
+    fun start(
+        state: State,
+        draft: String,
+        dictation: DictationClient,
+        capturesAudio: Boolean = false,
+        context: DictationContext? = null,
+    ): Reduced<State, Action> {
         // The engine streams whole-session transcripts; they land after whatever
         // was already typed. The base lives in state: a session switch moves the
         // recording to a composer with other text.
         val recording = state.recording
-        val input = DictationInput(capturesAudio)
+        val previousRetry = state.retry?.audioFile
+        val wasRetrying = state.isRetrying
+        val input = DictationInput(capturesAudio = capturesAudio, context = context)
         val press = dictation.begin(input)
-        val next = state.copy(error = null, phase = Phase.Preparing, base = State.base(after = draft), press = press)
+        val next = state.copy(error = null, phase = Phase.Preparing, base = State.base(after = draft), press = press, retry = null, isRetrying = false)
         val effect = Effect.run<Action>(
             onError = { error, send ->
-                val message = if (error is CancellationException) null else (error as? DictationError)?.errorDescription ?: error.message
-                send(Action.Stopped(errorMessage = message, recording = recording))
+                val message = when (error) {
+                    is CancellationException -> null
+                    is DictationError -> error.errorDescription
+                    // Never the system's own text: it goes to the log.
+                    else -> {
+                        AppLog.voice.error("Dictation failed (${error::class.java.name})")
+                        localized(R.string.composer_dictation_recognizer_failed)
+                    }
+                }
+                val retryFile = if (error is CancellationException) null else (error as? DictationError)?.retryFile
+                send(Action.Stopped(errorMessage = message, recording = recording, retryFile = retryFile))
             },
         ) { send ->
             DictationLatency.mark("effect_start")
@@ -334,7 +382,13 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
             val audio = if (capturesAudio) withContext(Dispatchers.Default) { input.takeAudio() } else null
             send(Action.Stopped(errorMessage = null, recording = recording, audio = audio))
         }.cancellable(CancelID(recording), cancelInFlight = true)
-        return Reduced(next, effect)
+
+        val extra = mutableListOf<Effect<Action>>()
+        if (wasRetrying) extra += Effect.cancel(RetryCancelID)
+        if (previousRetry != null) {
+            extra += Effect.run<Action> { withContext(Dispatchers.IO) { dictation.deleteRetry(previousRetry) } }
+        }
+        return Reduced(next, if (extra.isEmpty()) effect else Effect.merge(listOf(effect) + extra))
     }
 
     /**

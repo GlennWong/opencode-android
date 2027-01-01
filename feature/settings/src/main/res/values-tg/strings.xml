@@ -48,6 +48,22 @@
 
     <!-- Models › Provider -->
     <string name="settings_models_search_placeholder">Ҷустуҷӯи моделҳо</string>
+    <string name="settings_transcription_model">Модел</string>
+    <string name="settings_transcription_variant">Вариант</string>
+    <string name="settings_transcription_advanced">Пешрафта</string>
+    <string name="settings_transcription_language">Забон</string>
+    <string name="settings_transcription_language_placeholder">Авто</string>
+    <string name="settings_transcription_language_footer">Ишораи ихтиёрии забон, масалан en ё zh. Барои муайянкунии худкор холӣ гузоред.</string>
+    <string name="settings_transcription_prompt">Промпт</string>
+    <string name="settings_transcription_prompt_placeholder">Номҳо, истилоҳот ё контекст</string>
+    <string name="settings_transcription_prompt_footer">Имло ва тарзи баёнро раҳнамоӣ мекунад. Контексти охирини сессия ва пешнависи ҷории шумо ба таври худкор илова мешаванд.</string>
+    <string name="settings_transcription_no_models">Моделҳои созгор нестанд</string>
+    <string name="settings_transcription_no_models_description">Дар ин сервер модели транскрипсия ё модели бо дастгирии аудиоро пайваст кунед.</string>
+    <string name="settings_transcription_no_matching_models">Моделҳои мувофиқ нестанд</string>
+    <string name="settings_transcription_model_missing">Модел интихоб кунед</string>
+    <string name="settings_transcription_default_with_model">Пешфарз (%1$s)</string>
+    <string name="settings_transcription_no_server">Барои танзими диктаи фосилавӣ ба сервер пайваст шавед.</string>
+    <string name="settings_transcription_footer">Аудиои сабтшударо ба ҷойи шинохти нутқи дастгоҳ ба сервери пайвастшудаи OpenCode мефиристад.</string>
     <string name="settings_models_show_provider">%1$s-ро нишон диҳед</string>
 
     <!-- Notifications -->
@@ -65,6 +81,7 @@
     <string name="settings_sessions_composer_header">Майдони паём</string>
     <string name="settings_sessions_return_key_sends">Фиристодан бо тугмаи Return</string>
     <string name="settings_sessions_dictation">Дикта</string>
+    <string name="settings_sessions_remote_dictation">Диктаи фосилавӣ</string>
     <string name="settings_sessions_send_voice_as_audio">Фиристодани овоз ҳамчун аудио</string>
     <string name="settings_sessions_audio_footer">Моделҳои мувофиқ сабти шуморо мешунаванд. Барои таҳрири матн сабтро пеш аз фиристодан қатъ кунед.</string>
     <string name="settings_sessions_transcript_header">Матни суҳбат</string>
@@ -83,16 +100,10 @@
     <string name="settings_sessions_start_in_default_directory_footer">Сессияҳои нав дар %1$s, ҷое ки сервер ба кор дароварда шуд, оғоз мешаванд.</string>
     <string name="settings_sessions_start_in_default_directory_unknown_footer">Сессияҳои нав дар папкае оғоз мешаванд, ки сервер дар он ба кор дароварда шуд.</string>
     <string name="settings_sessions_start_in_recent_project_footer">Сессияҳои нав дар лоиҳае оғоз мешаванд, ки шумо онро бори охир истифода кардед.</string>
-    <string name="settings_sessions_list_header">Рӯйхати сессияҳо</string>
-    <string name="settings_sessions_group_by">Гурӯҳбандӣ аз рӯи</string>
-    <string name="settings_sessions_open_sessions">Сессияҳои кушода</string>
-    <string name="settings_sessions_open_sessions_footer">«Сессияҳои кушода» сессияҳоеро, ки мекушоед, то пӯшидани онҳо дар болои рӯйхат нигоҳ медорад.</string>
-    <string name="settings_sessions_servers_header">Намоиши сессияҳо аз</string>
-    <string name="settings_sessions_servers_footer">Рӯйхати сессияҳо инчунин сессияҳои серверҳои дигари шуморо нишон медиҳад. Бо кушодани яке аз онҳо ба сервери он мегузаред.</string>
-    <plurals name="settings_sessions_servers_show_all">
-        <item quantity="one">Ҳамаи %1$d серверро нишон диҳед</item>
-        <item quantity="other">Ҳамаи %1$d серверро нишон диҳед</item>
-    </plurals>
+    <string name="settings_sessions_open_at_launch">Ҳангоми оғоз кушодан</string>
+    <string name="settings_sessions_open_at_launch_new_session">Сеанси нав</string>
+    <string name="settings_sessions_open_at_launch_last_session">Сеанси охирин</string>
+    <string name="settings_sessions_open_at_launch_footer">Он чӣ барнома ҳангоми кушодан ё пас аз муддате баргаштан нишон медиҳад. Сеансро тавассути «Ҳангоми оғоз кушодан» дар менюи он интихоб кунед.</string>
 
     <!-- Connections -->
     <string name="settings_connections_title">Пайвастшавиҳо</string>
@@ -319,4 +330,15 @@
     <string name="settings_pairing_point_camera">Камераро ба рамзи QR равона кунед</string>
     <string name="settings_pairing_paste_link">Истиноди ҷуфткуниро часбонед</string>
     <string name="settings_pairing_computer_hint">Дар компютер Танзимотҳо → Ҷуфткунӣ-и OpenCode-ро кушоед ё %1$s-ро дар терминал иҷро кунед.</string>
+    <!-- Connection diagnosis: the error card's checks and Settings › Server's opt-in test. -->
+    <string name="settings_diagnosis_header">Ташхиси пайвастшавӣ</string>
+    <string name="settings_diagnosis_footer">Шабака, DNS ва порти ин %1$s санҷида мешавад, то бифаҳмед, ки чӣ ба пайвастшавӣ халал мерасонад.</string>
+    <string name="settings_diagnosis_test_connection">Пайвастшавиро санҷед</string>
+    <string name="settings_diagnosis_testing">Пайвастшавӣ санҷида мешавад…</string>
+    <string name="settings_diagnosis_test_again">Санҷишро такрор кунед</string>
+    <string name="settings_diagnosis_scan_new_code">Рамзи нави QR-ро скан кунед</string>
+    <string name="settings_diagnosis_retry">Аз нав пайваст шавед</string>
+    <string name="settings_diagnosis_check_passed">Гузашт</string>
+    <string name="settings_diagnosis_check_warning">Огоҳӣ</string>
+    <string name="settings_diagnosis_check_failed">Ноком шуд</string>
 </resources>

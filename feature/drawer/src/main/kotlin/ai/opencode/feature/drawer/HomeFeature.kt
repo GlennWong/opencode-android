@@ -5,7 +5,9 @@ import ai.opencode.core.dependencies.DateClient
 import ai.opencode.core.dependencies.DependencyKey
 import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.sharing.NewSessionStart
+import ai.opencode.core.sharing.SessionListGrouping
 import ai.opencode.core.sharing.SharedKeys
+import ai.opencode.core.sharing.OpenAtLaunch
 import ai.opencode.feature.transcript.SessionSeenWatermarks
 import ai.opencode.feature.transcript.sessionSeenWatermarks
 import ai.opencode.core.sharing.shared
@@ -44,10 +46,12 @@ import ai.opencode.feature.settings.whatsnew.WhatsNewFeature
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
 import ai.opencode.server.OpenCodeServerEvent
+import ai.opencode.server.model.OpenCodeAttention
 import ai.opencode.server.model.OpenCodeHomeSnapshot
 import ai.opencode.server.model.OpenCodeModelRef
 import ai.opencode.server.model.OpenCodeProject
 import ai.opencode.server.model.OpenCodeSession
+import ai.opencode.server.model.OpenCodeSessionOutcome
 import ai.opencode.server.model.OpenCodeTranscriptItem
 import ai.opencode.server.model.SessionActivity
 import ai.opencode.server.model.SessionTitle
@@ -89,6 +93,7 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         val projects: List<OpenCodeProject> = emptyList(),
         val sessions: List<OpenCodeSession> = emptyList(),
         val activeSessionIDs: Set<String> = emptySet(),
+        val runningJobs: HomeRunningJobs = HomeRunningJobs(),
         /**
          * Known `childID → parentID` links. A parent never changes, so links are merged in from
          * snapshots, `session.created` and the families this Home has read, never replaced.
@@ -130,17 +135,14 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         val waitingPicks: Map<String, OpenCodeModelRef> = emptyMap(),
         val sessionSnapshotOrder: List<String> = emptyList(),
         val attentionSessionIDs: Set<String> = emptySet(),
+        /** Those of [attentionSessionIDs] waiting only on a question. */
+        val questionSessionIDs: Set<String> = emptySet(),
         /** Runs that started (true) or ended (false) since the last snapshot landed, re-applied over the next one. */
         val runChangesDuringRefresh: Map<String, Boolean> = emptyMap(),
+        /** Agents applied since the snapshot read in flight started, re-applied over it. */
+        val agentsAppliedDuringRefresh: Map<String, String> = emptyMap(),
         /** Mirror of `SharedKeys.pinnedSessionKeys`. */
         val pinnedSessionKeys: List<String> = emptyList(),
-        /** Mirror of `SharedKeys.openSessionKeys`. */
-        val openSessionKeys: List<String> = emptyList(),
-        /** Session List Options: the one project the drawer lists, after its Show All. */
-        val drawerProject: OpenCodeProject? = null,
-        /** The other saved server [drawerProject] belongs to; null for this server's. */
-        val drawerProjectServer: OpenCodeServer? = null,
-        val otherServerReads: Map<String, Instant> = emptyMap(),
         /** Mirror of `SharedKeys.lastViewedSessionIDs`. */
         val lastViewedSessionIDs: Map<String, String> = emptyMap(),
         /** Mirror of `SharedKeys.sessionReadDates`. */
@@ -155,6 +157,9 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         val mutedSessionKeys: Set<String> = emptySet(),
         /** Mirror of `SharedKeys.hiddenSessionKeys`. */
         val hiddenSessionKeys: Set<String> = emptySet(),
+        val sidebar: SidebarState = SidebarState(),
+        /** Mirror of `SharedKeys.openAtLaunchChoices`. */
+        val openAtLaunchChoices: Map<String, OpenAtLaunch> = emptyMap(),
         /** Mirror of `SharedKeys.sidebarShown`: beside a wide window's sidebar, whether it shows. */
         val isSidebarShown: Boolean = true,
         /**
@@ -175,6 +180,9 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         val unsentDrafts: List<UnsentDraft> = emptyList(),
         val pendingDeletion: OpenCodeSession? = null,
         val deletionError: DrawerFailure? = null,
+        /** The session the drawer's Rename prompt is renaming, and the title typed so far. */
+        val pendingRename: OpenCodeSession? = null,
+        val renameDraft: String = "",
         val recentlyDeletedIDs: Set<String> = emptySet(),
         /**
          * Settings, pushed full screen over the drawer and the session; Back returns to whichever
@@ -249,27 +257,33 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
 
         /** A drawer row's status. */
         enum class Indicator {
-            attention, running, unread, none;
+            attention, running, failed, unread, none;
+
+            val isUnreadLike: Boolean get() = this == unread || this == failed
 
             /** The gauntlet pairs fixture actions with these names. */
             val labMarkName: String
                 get() = when (this) {
                     attention -> "attention"
                     running -> "running"
-                    unread, none -> "idle"
+                    failed, unread, none -> "idle"
                 }
         }
+
+        enum class StatusVisibility { Live, Cached, Hidden }
 
         /** Read/mute state and busy sessions, snapshotted once for bulk loops over `sessions`. */
         data class StatusSnapshot(
             val serverID: String,
-            val showsActivity: Boolean,
+            val visibility: StatusVisibility,
             val busy: Set<String>,
             val attention: Set<String>,
             val mutedKeys: Set<String>,
             val manuallyUnreadKeys: Set<String>,
             val readDates: Map<String, Instant>,
         ) {
+            val showsActivity: Boolean get() = visibility == StatusVisibility.Live
+
             fun key(id: String): String = "$serverID|$id"
 
             fun isMuted(id: String): Boolean = mutedKeys.isNotEmpty() && key(id) in mutedKeys
@@ -281,11 +295,13 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
             }
 
             fun indicator(session: OpenCodeSession): Indicator {
-                if (!showsActivity) return Indicator.none
+                if (visibility == StatusVisibility.Hidden) return Indicator.none
                 if (session.id in attention) return Indicator.attention
-                if (session.id in busy) return Indicator.running
+                if (session.id in busy) return if (showsActivity) Indicator.running else Indicator.none
                 // A muted session's read state is kept, just never shown.
-                if (isUnread(session) && !isMuted(session.id)) return Indicator.unread
+                if (isUnread(session) && !isMuted(session.id)) {
+                    return if (session.outcome == OpenCodeSessionOutcome.Failed) Indicator.failed else Indicator.unread
+                }
                 return Indicator.none
             }
 
@@ -297,7 +313,7 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
             fun needsCatchUp(session: OpenCodeSession): Boolean {
                 if (session.parentID != null || session.isArchived || isMuted(session.id)) return false
                 return when (indicator(session)) {
-                    Indicator.attention, Indicator.unread -> true
+                    Indicator.attention, Indicator.failed, Indicator.unread -> true
                     Indicator.running, Indicator.none -> false
                 }
             }
@@ -366,12 +382,12 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
 
         fun withServer(server: OpenCodeServer): State = copy(connection = connection.copy(server = server))
 
-        /**
-         * Like the TUI and the desktop app, a root is busy while it or anything in its family runs:
-         * subagents run in their own sessions. Shells don't count.
-         */
+        val workingSessionIDs: Set<String>
+            get() = if (runningJobs.owners.isEmpty()) activeSessionIDs else activeSessionIDs + runningJobs.owners.values
+
+        /** Like the desktop app, a root is busy while it or anything in its family runs or has background work. */
         val busySessionIDs: Set<String>
-            get() = if (activeSessionIDs.isEmpty()) emptySet() else parentSources.busy(activeSessionIDs)
+            get() = workingSessionIDs.let { if (it.isEmpty()) emptySet() else parentSources.busy(it) }
 
         /** Every parent link Home knows, including the open and remembered sessions' families. */
         val knownParents: Map<String, String> get() = parentSources.knownParents
@@ -395,18 +411,20 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         /** Running sessions whose known parent chain does not yet reach a listed root. */
         val unattributedActiveSessionIDs: Set<String>
             get() {
-                if (activeSessionIDs.isEmpty()) return emptySet()
+                val working = workingSessionIDs
+                if (working.isEmpty()) return emptySet()
                 val parents = knownParents
-                return activeSessionIDs.filterTo(LinkedHashSet()) { !isAttributed(it, parents) }
+                return working.filterTo(LinkedHashSet()) { !isAttributed(it, parents) }
             }
 
         /** Top-most busy ancestors and busy listed sessions. */
         val busyTopIDs: Set<String>
             get() {
-                if (activeSessionIDs.isEmpty()) return emptySet()
+                val working = workingSessionIDs
+                if (working.isEmpty()) return emptySet()
                 val parents = knownParents
                 val listed = sessions.mapTo(HashSet()) { it.id }
-                return SessionActivity.ancestors(activeSessionIDs, parents).filterTo(LinkedHashSet()) {
+                return SessionActivity.ancestors(working, parents).filterTo(LinkedHashSet()) {
                     parents[it] == null || it in listed
                 }
             }
@@ -466,6 +484,8 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
             get() = catchUp != null ||
                 isSettingsShown ||
                 pendingDeletion != null ||
+                pendingRename != null ||
+                sidebar.prompt != null ||
                 selectedTranscriptFetch != null ||
                 pendingSubagentPush != null ||
                 pendingLinkedSessionOpen != null ||
@@ -497,7 +517,7 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         }
 
         /** A reconnect, a server's first connection, or a return to the app: the next list and attention read set the baseline quietly. */
-        fun unsettlingNotices(): State = copy(noticeReadiness = NoticeReadiness.unsettled)
+        fun unsettlingNotices(): State = copy(noticeReadiness = NoticeReadiness.unsettled, runningJobs = runningJobs.invalidated())
 
         /** The screen on top: the last pushed subagent, else the session. */
         val topDetail: SessionFeature.State? get() = subagentStack.lastOrNull() ?: sessionDetail
@@ -569,13 +589,14 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
                     defaultDirectory = snapshot.defaultDirectory,
                     sessionPages = SessionPages(older = SessionPageCursor(next = snapshot.nextCursor)),
                     pinnedSessionKeys = shared(SharedKeys.pinnedSessionKeys).value,
-                    openSessionKeys = shared(SharedKeys.openSessionKeys).value,
                     lastViewedSessionIDs = shared(SharedKeys.lastViewedSessionIDs).value,
                     sessionReadDates = shared(SharedKeys.sessionReadDates).value,
                     sessionSeenWatermarks = shared(SharedKeys.sessionSeenWatermarks).value,
                     manuallyUnreadSessionKeys = shared(SharedKeys.manuallyUnreadSessionKeys).value,
                     mutedSessionKeys = shared(SharedKeys.mutedSessionKeys).value,
                     hiddenSessionKeys = shared(SharedKeys.hiddenSessionKeys).value,
+                    sidebar = SidebarState.stored(),
+                    openAtLaunchChoices = shared(SharedKeys.openAtLaunchChoices).value,
                     isSidebarShown = shared(SharedKeys.sidebarShown).value,
                     showsWhatsNewButton = WhatsNewFeature.State().showsButton,
                     initializedInboxServerIDs = shared(SharedKeys.initializedInboxServerIDs).value,
@@ -601,6 +622,7 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         val sessionIndex: Int,
         val wasActive: Boolean,
         val neededAttention: Boolean,
+        val waitedOnQuestion: Boolean = false,
         val runChangeDuringRefresh: Boolean?,
         /** The draft that replaced the open session, if it was open. */
         val replacementDraftID: Int? = null,
@@ -626,8 +648,6 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
     sealed interface DelegateAction {
         /** Connects to another saved server. */
         data class ServerSwitchTapped(val server: OpenCodeServer) : DelegateAction
-        /** Session List Options: a session of another saved server, which opens once that server connects. */
-        data class SessionOnServerTapped(val server: OpenCodeServer, val sessionID: String) : DelegateAction
         /** Renames a saved server in place, without reconnecting (Home also takes the name). */
         data class ServerRenamed(val server: OpenCodeServer, val name: String) : DelegateAction
         /** Opens a saved server's address, credentials and headers for editing. */
@@ -645,6 +665,7 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         data class Traces(val action: TraceUploadsFeature.Action) : Action
         data class InboxSidebar(val action: InboxSidebarFeature.Action) : Action
         data class SessionPages(val action: SessionPagesAction) : Action
+        data class Sidebar(val action: SidebarAction) : Action
         /** The drawer's What's New row: open (`buttonTapped`) or hide (`hideTapped`). */
         data class WhatsNew(val action: WhatsNewFeature.Action) : Action
         /** Preferences (`:feature:settings`' `HomeSettingsFeature`); Home's own sender is the sidebar toggle. */
@@ -665,6 +686,8 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         /** Last-known running state is too old to show while reconnecting. */
         data object LastKnownActivityExpired : Action
         data object RetryConnectionTapped : Action
+        data object RetryConnectionAllowed : Action
+        data object RetryConnectionBlocked : Action
         /** Grace timers and scene activation: see [HomeConnectionFeature.Action]. */
         data object SceneBecameActive : Action
         data object ReconnectingGraceElapsed : Action
@@ -698,16 +721,17 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         /** The unsent outbox changed: the list's unsent sessions are read again. */
         data object UnsentDraftsChanged : Action
         data class TogglePin(val sessionID: String) : Action
-        /** Session List Options: the close button of a row in Open. */
-        data class OpenSessionClosed(val sessionID: String, val server: OpenCodeServer) : Action
-        /** Session List Options: a project's Show All, or back to every project (null). */
-        data class DrawerProjectChanged(val project: OpenCodeProject?, val server: OpenCodeServer? = null) : Action
-        /** Session List Options: another saved server's sessions, read for the list. */
-        data class OtherServerSnapshotLoaded(val server: OpenCodeServer, val snapshot: OpenCodeHomeSnapshot) : Action
+        data class SessionListGroupingChanged(val grouping: SessionListGrouping) : Action
+        data class SessionListShowsTimeChanged(val on: Boolean) : Action
+        data class SessionListShowsProjectChanged(val on: Boolean) : Action
+        data class SessionListShowsCountChanged(val on: Boolean) : Action
+        data class SessionListSectionToggled(val sectionID: String) : Action
         /** Session List Options: + on a project's header. */
         data class NewSessionInProjectTapped(val directory: String) : Action
         data class ToggleMute(val sessionID: String) : Action
         data class ToggleHidden(val sessionID: String) : Action
+        /** The session menu's Open at Launch. */
+        data class ToggleOpenAtLaunch(val sessionID: String) : Action
         data class MovePinUp(val sessionID: String) : Action
         data class MovePinDown(val sessionID: String) : Action
         data class DrawerPinZoneCrossed(val entered: Boolean) : Action
@@ -719,6 +743,11 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         data object DeleteSessionConfirmed : Action
         data class DeleteSessionResponse(val sessionID: String, val backup: DeletionBackup, val error: OpenCodeClientError?) : Action
         data object ClearDeletionError : Action
+        data class RenameSessionTapped(val sessionID: String) : Action
+        data class RenameDraftChanged(val draft: String) : Action
+        data object RenameSessionCancelled : Action
+        data object RenameSessionSubmitted : Action
+        data class RenameSessionResponse(val sessionID: String, val title: String, val error: OpenCodeClientError?) : Action
         data class MarkRead(val sessionID: String) : Action
         data class ViewAcknowledged(val sessionID: String, val idle: Long) : Action
         data class MarkUnread(val sessionID: String) : Action
@@ -726,6 +755,8 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         data class DefaultDirectoryLoaded(val directory: String) : Action
         data class ActiveAncestryResolved(val parents: Map<String, String>) : Action
         data class AttentionRefreshed(val sessionIDs: Set<String>) : Action
+        data class AttentionBreakdownRefreshed(val serverID: String, val attention: OpenCodeAttention) : Action
+        data class RunningJobsRefreshed(val serverID: String, val generation: Int, val read: HomeRunningJobs.Read) : Action
         data class SideQuestionFinished(val sessionID: String, val result: SessionFeature.Action.SideQuestionFinished) : Action
         /** The open session's own actions (`ifLet`); Home matches them after the screen has reduced them. */
         data class SessionDetail(val action: PresentationAction<SessionFeature.Action>) : Action
@@ -746,6 +777,7 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         data class DrawerRowPressed(val sessionID: String) : Action
         /** The app left the screen: the stream stays live a little longer. */
         data object SceneEnteredBackground : Action
+        data class LiveUpdatesHoldEnded(val generation: Int) : Action
         data class SessionNavigationReady(val sessionID: String) : Action
         data class SelectedTranscriptResponse(
             val sessionID: String,
@@ -788,10 +820,10 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
     /** Cancellation identities, shared with `HomeConnectionFeature`. */
     sealed interface CancelID {
         data object Events : CancelID
-        data object OtherServers : CancelID
         data object Refresh : CancelID
         data object ActiveAncestry : CancelID
         data object Attention : CancelID
+        data object RunningJobs : CancelID
         data object Prefetch : CancelID
         data object SelectedTranscript : CancelID
         data object DeletionError : CancelID
@@ -803,13 +835,16 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
         data object NetworkPath : CancelID
         data object ConnectionGrace : CancelID
         data object LiveUpdatesAfterLeaving : CancelID
+        data object LocalNetworkCheck : CancelID
         data object SessionActivityWait : CancelID
         data class CachedTranscript(val sessionID: String) : CancelID
         data object LinkedSessionOpen : CancelID
         data class DeleteSession(val sessionID: String) : CancelID
+        data class RenameSession(val sessionID: String) : CancelID
         data class ViewReceipt(val sessionID: String) : CancelID
         data object SessionSearch : CancelID
         data object OlderSessions : CancelID
+        data object SidebarHideExpiry : CancelID
     }
 
     /** The assembled body (`HomeFeatureComposition.kt`). */
@@ -850,8 +885,6 @@ class HomeFeature : Reducer<HomeFeature.State, HomeFeature.Action> {
 
         /** How many uncached rows to warm after each snapshot. */
         const val prefetchCount = 3
-        /** Session List Options: how long another server's sessions stay unread again. */
-        const val otherServersFreshSeconds = 30L
 
         /** Bounds the in-memory transcripts. */
         const val transcriptMemoryLimit = 8
@@ -947,18 +980,22 @@ internal fun HomeFeature.State.syncAbsorbedDraft(detail: SessionFeature.State) {
     dependency(ComposerPersistence).syncAbsorbedDraft(server.persistenceID, detail.session, detail.draftProject, detail.sessionComposer)
 }
 
-/** Opens the remembered session for this server, else a draft. */
+/** Opens what Open at Launch asks for: after time away the chosen session or a new one, else the remembered session, else a draft. */
 fun HomeFeature.State.restoringInitialSession(): HomeFeature.State {
-    if (!isWindowLocal && wasAwayLongEnoughForNewSession(dependency(AppAwayDate).now())) return openingDraft(reason = "you came back after a while")
-    val rememberedID = lastViewedSessionIDs[server.persistenceID]
+    val awayLong = !isWindowLocal && wasAwayLongEnoughForNewSession(dependency(AppAwayDate).now())
+    val (checked, chosen) = checkingOpenAtLaunchSession()
+    if (awayLong && chosen != null) return checked.openingAtLaunch(chosen, reason = "you came back after a while")
+    if (awayLong && checked.openAtLaunch == OpenAtLaunch.NewSession) return checked.openingDraft(reason = "you came back after a while")
+    val rememberedID = checked.lastViewedSessionIDs[server.persistenceID]
     val session = rememberedID?.let { id -> sessions.firstOrNull { it.id == id } }
     if (session != null) {
-        return markingReadLocally(session).let {
+        return checked.markingReadLocally(session).let {
             it.openingDetail(session, cachedItems = it.cachedTranscriptItems(session), reason = "the app restored it")
         }
     }
     // An unloaded list can't say the session is gone.
-    val s = if (snapshotLoaded) updatingLastViewedSessionIDs { it - server.persistenceID } else this
+    val s = if (snapshotLoaded) checked.updatingLastViewedSessionIDs { it - server.persistenceID } else checked
+    if (chosen != null) return s.openingAtLaunch(chosen, reason = "the app opened it at launch")
     return s.openingDraft(reason = "the app restored a draft")
 }
 
@@ -1091,6 +1128,18 @@ fun HomeFeature.State.notingModel(model: OpenCodeModelRef, sessionID: String, re
         next
     }
 }
+
+/** The server has [agent] for [sessionID]: the list, the pushed subagents and its snapshot say so. */
+internal fun HomeFeature.State.notingAgent(agent: String, sessionID: String): HomeFeature.State =
+    copy(agentsAppliedDuringRefresh = agentsAppliedDuringRefresh + (sessionID to agent))
+        .updatingSession(sessionID) { it.copy(agent = agent) }
+        .updatingSubagents { it.agentApplied(agent, sessionID) }
+        .updatingSnapshot(sessionID) { snapshot ->
+            snapshot.copy(
+                session = snapshot.session.copy(agent = agent),
+                family = snapshot.family.map { if (it.id == sessionID) it.copy(agent = agent) else it },
+            )
+        }
 
 internal data class DetailTransition(
     val navID: Int,

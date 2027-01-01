@@ -1,10 +1,5 @@
 # OpenCode for Android
 
-> This fork keeps the official Android app on **Android 12 (API 31)**. The upstream app has
-> moved to [`anomalyco/opencode-mobile/android`](https://github.com/anomalyco/opencode-mobile/tree/dev/android)
-> and officially supports Android 13+; see [`docs/android12.md`](docs/android12.md) for the
-> downstream sync and fallback policy.
-
 The OpenCode app for Android, in Kotlin with Jetpack Compose and Material 3
 Expressive. The iOS app is the spec: same features, flows, copy and server contract, with
 Android-native visuals. Contributor and agent rules are in [AGENTS.md](AGENTS.md); parity with
@@ -24,8 +19,8 @@ account, tap **Become a tester**, then install OpenCode from Play. Every release
 Release) arrives as a Play update. Details in [docs/releasing.md](docs/releasing.md).
 
 **Sideload instead:** every release has an APK on its
-[GitHub release](https://github.com/anomalyco/opencode-mobile/releases/latest). The upstream
-APK runs on Android 13 or newer; this fork's debug APK has minSdk 31.
+[GitHub release](https://github.com/anomalyco/opencode-mobile/releases/latest). It runs on
+Android 13 or newer.
 
 1. On your phone, open
    [opencode-android.apk](https://github.com/anomalyco/opencode-mobile/releases/latest/download/opencode-android.apk).
